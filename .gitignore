@@ -1,0 +1,9 @@
+build/
+dist/
+*.o
+*.d
+*.dll
+*.so
+*.dylib
+*.zip
+.DS_Store

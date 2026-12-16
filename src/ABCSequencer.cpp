@@ -1,0 +1,836 @@
+// ABCSequencer BUILD MARKER: 16HP-v9 (dark/light panels, logos flush lower-left like Navigator)
+#include "plugin.hpp"
+#include <osdialog.h>
+#include <fstream>
+#include <array>
+#include <vector>
+#include <memory>
+#include <atomic>
+#include <cmath>
+#include <cctype>
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+
+static const int SONG_COUNT = 4;
+
+struct NoteEvent {
+	double start = 0, duration = 0;
+	std::vector<int> pitches;
+	NoteEvent(double s, double d, const std::vector<int>& p) : start(s), duration(d), pitches(p) {}
+};
+
+struct Score {
+	std::vector<NoteEvent> events;
+	double beats = 0, bpm = 120;
+};
+
+static int pitchOf(char c, int octave, int accidental) {
+	int pc = 0;
+	switch (std::toupper((unsigned char)c)) {
+		case 'C': pc=0; break; case 'D': pc=2; break; case 'E': pc=4; break;
+		case 'F': pc=5; break; case 'G': pc=7; break; case 'A': pc=9; break;
+		case 'B': pc=11; break;
+	}
+	return (octave + 1) * 12 + pc + accidental;
+}
+
+static bool noteChar(char c) { return (c >= 'A' && c <= 'G') || (c >= 'a' && c <= 'g'); }
+
+static double lengthAfter(const std::string& s, size_t& p) {
+	size_t start = p;
+	while (p < s.size() && std::isdigit((unsigned char)s[p])) ++p;
+	double numerator = p > start ? std::atof(s.substr(start, p-start).c_str()) : 1.;
+	if (p < s.size() && s[p] == '/') {
+		++p;
+		start = p;
+		while (p < s.size() && std::isdigit((unsigned char)s[p])) ++p;
+		double denominator = p > start ? std::atof(s.substr(start, p-start).c_str()) : 2.;
+		if (denominator > 0) numerator /= denominator;
+		else numerator = 1.;
+	}
+	return numerator;
+}
+
+static int parsePitch(const std::string& s, size_t& p, const std::array<int,7>& key,
+                      std::array<int,7>& barAcc) {
+	int accidental = 999;
+	if (p < s.size() && (s[p] == '^' || s[p] == '_' || s[p] == '=')) {
+		char a = s[p++]; accidental = a == '^' ? 1 : (a == '_' ? -1 : 0);
+		if (p < s.size() && s[p] == a && a != '=') { accidental *= 2; ++p; }
+	}
+	if (p >= s.size() || !noteChar(s[p])) return -1;
+	char c = s[p++];
+	const std::string letters = "CDEFGAB";
+	int ix = (int)letters.find((char)std::toupper((unsigned char)c));
+	int octave = std::islower((unsigned char)c) ? 5 : 4;
+	while (p < s.size() && (s[p] == ',' || s[p] == '\'')) {
+		octave += s[p] == '\'' ? 1 : -1; ++p;
+	}
+	if (accidental != 999) barAcc[ix] = accidental;
+	else accidental = barAcc[ix] != 999 ? barAcc[ix] : key[ix];
+	return pitchOf(c, octave, accidental);
+}
+
+static std::array<int,7> keyAccidentals(std::string name) {
+	std::array<int,7> result{};
+	// Major and relative minor key signatures, up to seven accidentals.
+	static const char* sharpKeys[] = {"G", "D", "A", "E", "B", "F#", "C#"};
+	static const char* flatKeys[] = {"F", "Bb", "Eb", "Ab", "Db", "Gb", "Cb"};
+	static const char* minorSharp[] = {"Em", "Bm", "F#m", "C#m", "G#m", "D#m", "A#m"};
+	static const char* minorFlat[] = {"Dm", "Gm", "Cm", "Fm", "Bbm", "Ebm", "Abm"};
+	int count = 0, sign = 0;
+	for (int i=0; i<7; ++i) {
+		if (name == sharpKeys[i] || name == minorSharp[i]) {count=i+1; sign=1; break;}
+		if (name == flatKeys[i] || name == minorFlat[i]) {count=i+1; sign=-1; break;}
+	}
+	const int sharpOrder[] = {3,0,4,1,5,2,6}; // F C G D A E B
+	const int flatOrder[] = {6,2,5,1,4,0,3};  // B E A D G C F
+	for (int i=0; i<count; ++i) result[sign>0 ? sharpOrder[i] : flatOrder[i]] = sign;
+	return result;
+}
+
+static std::shared_ptr<const Score> parseABC(const std::string& text) {
+	auto score = std::make_shared<Score>();
+	double unit = .5; // ABC default L:1/8, in quarter-note beats
+	std::array<int,7> key{};
+	std::array<int,7> barAcc;
+	barAcc.fill(999);
+	std::string body;
+	size_t pos=0;
+	while (pos < text.size()) {
+		size_t end = text.find('\n', pos);
+		if (end == std::string::npos) end = text.size();
+		std::string line = text.substr(pos, end-pos);
+		if (line.size() >= 2 && line[1] == ':') {
+			std::string value = line.substr(2);
+			while (!value.empty() && std::isspace((unsigned char)value[0])) value.erase(0,1);
+			while (!value.empty() && std::isspace((unsigned char)value.back())) value.pop_back();
+			if (line[0] == 'L') {
+				size_t slash = value.find('/');
+				if (slash != std::string::npos) {
+					double a=std::atof(value.substr(0,slash).c_str());
+					double b=std::atof(value.substr(slash+1).c_str());
+					if (a>0 && b>0) unit=4*a/b;
+				}
+			} else if (line[0] == 'Q') {
+				size_t eq=value.find('=');
+				double bpm=std::atof(value.substr(eq == std::string::npos ? 0 : eq+1).c_str());
+				if (bpm >= 10 && bpm <= 500) {
+					double multiplier=1.;
+					if (eq != std::string::npos) {
+						std::string beat=value.substr(0,eq);
+						size_t slash=beat.find('/');
+						if (slash != std::string::npos) {
+							double a=std::atof(beat.substr(0,slash).c_str());
+							double b=std::atof(beat.substr(slash+1).c_str());
+							if (a>0 && b>0) multiplier=4*a/b;
+						}
+					}
+					score->bpm = std::max(10., std::min(500., bpm*multiplier));
+				}
+			} else if (line[0] == 'K') key=keyAccidentals(value);
+		} else {
+			size_t comment=line.find('%');
+			body += line.substr(0,comment); body += ' ';
+		}
+		pos = end + 1;
+	}
+	double cursor=0, triplet=1.; int tripletLeft=0;
+	for (size_t i=0; i<body.size();) {
+		char c=body[i];
+		if (c == '|') { barAcc.fill(999); ++i; continue; }
+		if (c == '(' && i+1<body.size() && body[i+1]=='3') {
+			tripletLeft=3; triplet=2./3.; i+=2; continue;
+		}
+		if (c == '[' && i+1<body.size() && (std::isdigit((unsigned char)body[i+1]) || body[i+1]=='|')) {
+			++i; continue;
+		}
+		if (c == '[') {
+			++i; std::vector<int> chord;
+			while (i<body.size() && body[i]!=']') {
+				size_t old=i;
+				int n=parsePitch(body,i,key,barAcc);
+				if (n>=0) { if (chord.size()<16) chord.push_back(n); lengthAfter(body,i); }
+				else i=old+1;
+			}
+			if (i<body.size()) ++i;
+			double dur=unit*lengthAfter(body,i)*(tripletLeft>0 ? triplet : 1.);
+			if (!chord.empty()) score->events.push_back(NoteEvent{cursor,dur,chord});
+			cursor+=dur;
+			if (tripletLeft>0) --tripletLeft;
+			continue;
+		}
+		if (c=='z' || c=='x' || noteChar(c) || c=='^' || c=='_' || c=='=') {
+			bool rest=(c=='z'||c=='x');
+			int pitch=-1;
+			if (rest) ++i;
+			else {
+				size_t old=i; pitch=parsePitch(body,i,key,barAcc);
+				if (pitch<0) {i=old+1; continue;}
+			}
+			double dur=unit*lengthAfter(body,i)*(tripletLeft>0 ? triplet : 1.);
+			if (!rest) score->events.push_back(NoteEvent{cursor,dur,{pitch}});
+			cursor+=dur;
+			if (tripletLeft>0) --tripletLeft;
+			continue;
+		}
+		++i;
+	}
+	score->beats=cursor;
+	return score;
+}
+
+// --- Text helpers for pasted ABC ---------------------------------------------------------------
+
+// Clipboard text from Windows uses \r\n; the parser expects plain \n.
+static std::string normalizeText(const std::string& s) {
+	std::string out;
+	out.reserve(s.size());
+	for (size_t i=0; i<s.size(); ++i) {
+		if (s[i] == '\r') {
+			if (i+1 < s.size() && s[i+1] == '\n') continue;   // \r\n -> \n
+			out += '\n';                                       // lone \r -> \n
+		}
+		else out += s[i];
+	}
+	if (out.size() > 65536) out.resize(65536);                 // sanity limit
+	return out;
+}
+
+static std::string trimmed(const std::string& s) {
+	size_t a = s.find_first_not_of(" \t\r\n");
+	if (a == std::string::npos) return "";
+	size_t b = s.find_last_not_of(" \t\r\n");
+	return s.substr(a, b-a+1);
+}
+
+// Returns the text of the first "T:" line, "Untitled" if there is none, or "" if the tune is empty.
+static std::string extractTitle(const std::string& text) {
+	if (trimmed(text).empty()) return "";
+	size_t pos = 0;
+	while (pos < text.size()) {
+		size_t end = text.find('\n', pos);
+		if (end == std::string::npos) end = text.size();
+		std::string line = trimmed(text.substr(pos, end-pos));
+		if (line.size() >= 2 && line[0] == 'T' && line[1] == ':') {
+			std::string t = trimmed(line.substr(2));
+			if (!t.empty()) return t;
+		}
+		pos = end + 1;
+	}
+	return "Untitled";
+}
+
+struct ABCSequencer : Module {
+	enum ParamId { PLAY_PARAM, STOP_PARAM, RESET_PARAM, NEXT_PARAM, PREV_PARAM,
+		REPEAT_PARAM, REPEAT_COUNT_PARAM, ADVANCE_PARAM, PARAMS_LEN };
+	enum InputId { CLOCK_INPUT, PLAY_INPUT, STOP_INPUT, RESET_INPUT,
+		NEXT_INPUT, PREV_INPUT, INPUTS_LEN };
+	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, OUTPUTS_LEN };
+	enum LightId { PLAY_LIGHT, RESET_LIGHT, STOP_LIGHT, LIGHTS_LEN };
+
+	std::string songs[SONG_COUNT];
+	std::string titles[SONG_COUNT];                 // display titles, set by updateSong()
+	std::shared_ptr<const Score> scores[SONG_COUNT];
+	int selectedSong = 0;                           // the tune that copy/paste acts on (UI only)
+	bool darkPanel = true;                          // panel theme, saved with the patch
+	std::atomic<int> playingSong{0};                // the tune the sequencer will play / is playing
+	std::atomic<int> cueRequest{-1};                // set by the LCD, applied in process()
+	std::atomic<bool> activeDisplay{false};         // running or waiting for clock (for the LCD marker)
+
+	dsp::SchmittTrigger playButton, stopButton, resetButton, nextButton, prevButton;
+	dsp::SchmittTrigger playCV, stopCV, resetCV, nextCV, prevCV, clockTrigger;
+	dsp::PulseGenerator eocPulse;
+	bool running=false, pendingStart=false;
+	double beat=0, clockTime=0, clockPeriod=.5;
+	int clockPulses=0, completed=0;
+	float resetFlash=0.f;
+
+	ABCSequencer() {
+		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
+		configButton(PLAY_PARAM,"Play"); configButton(STOP_PARAM,"Stop");
+		configButton(RESET_PARAM,"Reset"); configButton(NEXT_PARAM,"Next tune");
+		configButton(PREV_PARAM,"Previous tune");
+		configSwitch(REPEAT_PARAM,0,1,0,"Repeats",{"Off","On"});
+		configSwitch(REPEAT_COUNT_PARAM,0,3,0,"Repeat count",{"2","3","4","Infinite"});
+		configSwitch(ADVANCE_PARAM,0,1,0,"Continue to next tune",{"Off","On"});
+		configInput(CLOCK_INPUT,"Clock (one pulse per quarter note)");
+		configInput(PLAY_INPUT,"Play trigger"); configInput(STOP_INPUT,"Stop trigger");
+		configInput(RESET_INPUT,"Reset trigger"); configInput(NEXT_INPUT,"Next tune trigger");
+		configInput(PREV_INPUT,"Previous tune trigger");
+		configOutput(PITCH_OUTPUT,"Polyphonic pitch (V/oct)");
+		configOutput(GATE_OUTPUT,"Polyphonic gate"); configOutput(EOC_OUTPUT,"End of cycle trigger");
+		for (int i=0;i<SONG_COUNT;i++) scores[i]=parseABC("");
+	}
+
+	void updateSong(int i, const std::string& s) {
+		if (i<0 || i>=SONG_COUNT) return;
+		songs[i]=normalizeText(s);
+		titles[i]=extractTitle(songs[i]);
+		std::atomic_store(&scores[i],parseABC(songs[i]));
+	}
+
+	// Called from the UI thread (menu / Ctrl+V on the LCD).
+	void pasteFromClipboard(int i) {
+		if (i<0 || i>=SONG_COUNT) return;
+		const char* clip = glfwGetClipboardString(APP->window->win);
+		if (!clip || !*clip) return;
+		updateSong(i, clip);
+	}
+
+	void copyToClipboard(int i) {
+		if (i<0 || i>=SONG_COUNT) return;
+		glfwSetClipboardString(APP->window->win, songs[i].c_str());
+	}
+
+	// Next (dir = 1) or previous (dir = -1) tune that actually contains notes.
+	int nextFilled(int from, int dir) {
+		for (int k=1; k<=SONG_COUNT; k++) {
+			int idx=((from+dir*k)%SONG_COUNT+SONG_COUNT)%SONG_COUNT;
+			auto s=std::atomic_load(&scores[idx]);
+			if (s && s->beats>0) return idx;
+		}
+		return from;
+	}
+
+	json_t* dataToJson() override {
+		json_t* root=json_object(), *arr=json_array();
+		for (const auto& song:songs) json_array_append_new(arr,json_string(song.c_str()));
+		json_object_set_new(root,"songs",arr);
+		json_object_set_new(root,"selectedSong",json_integer(selectedSong));
+		json_object_set_new(root,"darkPanel",json_boolean(darkPanel));
+		return root;
+	}
+
+	void dataFromJson(json_t* root) override {
+		json_t* arr=json_object_get(root,"songs");
+		if (json_is_array(arr)) {
+			size_t n=std::min<size_t>(json_array_size(arr),(size_t)SONG_COUNT);   // old 3-song patches still load
+			for (size_t i=0;i<n;i++) {
+				json_t* v=json_array_get(arr,i);
+				if (json_is_string(v)) updateSong((int)i,json_string_value(v));
+			}
+		}
+		json_t* v=json_object_get(root,"selectedSong");
+		if (json_is_integer(v)) selectedSong=std::max(0,std::min(SONG_COUNT-1,(int)json_integer_value(v)));
+		json_t* dark=json_object_get(root,"darkPanel");
+		if (dark) darkPanel=json_is_true(dark);
+		playingSong=selectedSong;
+	}
+
+	void process(const ProcessArgs& args) override {
+		bool play=playButton.process(params[PLAY_PARAM].getValue()) || playCV.process(inputs[PLAY_INPUT].getVoltage());
+		bool stop=stopButton.process(params[STOP_PARAM].getValue()) || stopCV.process(inputs[STOP_INPUT].getVoltage());
+		bool reset=resetButton.process(params[RESET_PARAM].getValue()) || resetCV.process(inputs[RESET_INPUT].getVoltage());
+		bool next=nextButton.process(params[NEXT_PARAM].getValue()) || nextCV.process(inputs[NEXT_INPUT].getVoltage());
+		bool prev=prevButton.process(params[PREV_PARAM].getValue()) || prevCV.process(inputs[PREV_INPUT].getVoltage());
+		bool external=inputs[CLOCK_INPUT].isConnected();
+		clockTime+=args.sampleTime;
+		bool tick=clockTrigger.process(inputs[CLOCK_INPUT].getVoltage());
+		if (external && tick) {
+			if (clockPulses>0 && clockTime>.002 && clockTime<10.) clockPeriod=clockTime;
+			clockTime=0.; ++clockPulses;
+		}
+		if (stop) {running=false; pendingStart=false;}
+		if (reset) {beat=0; completed=0; running=false; pendingStart=false; resetFlash=.12f;}
+
+		// A click on the LCD cues that tune, but never interrupts playback.
+		int cue=cueRequest.exchange(-1);
+		if (cue>=0 && cue<SONG_COUNT && !running) {playingSong=cue; beat=0; completed=0;}
+
+		int ps=playingSong.load();
+		if (next || prev) {
+			ps=nextFilled(ps,next?1:-1);
+			playingSong=ps;
+			beat=0; completed=0;
+			if (external && running) {running=false; pendingStart=true;}
+		}
+		if (play) {
+			beat=0; completed=0;
+			running=!external; pendingStart=external;
+		}
+		if (external && tick && pendingStart) {
+			pendingStart=false; running=true; beat=0;
+		}
+		auto score=std::atomic_load(&scores[ps]);
+		if (running && score && score->beats>0) {
+			double period=external ? clockPeriod : 60./score->bpm;
+			if (period<.001) period=.5;
+			// Detect current event before advancing, to play the first note immediately.
+			std::array<float,16> volts{};
+			std::array<float,16> gates{};
+			int channels=0;
+			for (const auto& ev:score->events) {
+				if (beat >= ev.start && beat < ev.start+ev.duration) {
+					bool gateOn=(beat-ev.start)<ev.duration*.9;
+					for (int midi:ev.pitches) {
+						if (channels>=16) break;
+						volts[channels]=(midi-60)/12.f;
+						gates[channels]=gateOn ? 10.f : 0.f;
+						++channels;
+					}
+				}
+			}
+			outputs[PITCH_OUTPUT].setChannels(std::max(1,channels));
+			outputs[GATE_OUTPUT].setChannels(std::max(1,channels));
+			for (int i=0;i<std::max(1,channels);i++) {
+				outputs[PITCH_OUTPUT].setVoltage(volts[i],i);
+				outputs[GATE_OUTPUT].setVoltage(gates[i],i);
+			}
+			beat+=args.sampleTime/period;
+			if (beat>=score->beats) {
+				eocPulse.trigger(.01f);
+				++completed; beat=0;
+				bool repeat=params[REPEAT_PARAM].getValue()>.5f;
+				int choice=(int)std::round(params[REPEAT_COUNT_PARAM].getValue());
+				bool again=repeat && (choice==3 || completed<choice+2);
+				if (!again) {
+					completed=0;
+					if (params[ADVANCE_PARAM].getValue()>.5f) playingSong=nextFilled(ps,1);
+					else running=false;
+				}
+			}
+		} else {
+			outputs[PITCH_OUTPUT].setChannels(1);
+			outputs[GATE_OUTPUT].setChannels(1);
+			outputs[PITCH_OUTPUT].setVoltage(0);
+			outputs[GATE_OUTPUT].setVoltage(0);
+			if (running) running=false;   // the selected tune is empty: nothing to play
+		}
+		outputs[EOC_OUTPUT].setVoltage(eocPulse.process(args.sampleTime)?10.f:0.f);
+
+		// Status LEDs
+		bool active=running || pendingStart;
+		activeDisplay.store(active);
+		lights[PLAY_LIGHT].setBrightness(active ? 1.f : 0.f);
+		lights[STOP_LIGHT].setBrightness(active ? 0.f : 1.f);
+		if (resetFlash>0.f) resetFlash-=args.sampleTime;
+		lights[RESET_LIGHT].setBrightness(resetFlash>0.f ? 1.f : 0.f);
+	}
+};
+
+// --- Display helpers -----------------------------------------------------------------------------
+
+static void popLastUtf8Char(std::string& t) {
+	while (!t.empty()) {
+		unsigned char c = t.back();
+		t.pop_back();
+		if ((c & 0xC0) != 0x80) break;   // stop after removing a lead (or ASCII) byte
+	}
+}
+
+static std::string upperAscii(std::string s) {
+	for (auto& ch : s) if ((unsigned char)ch < 0x80) ch = (char)std::toupper((unsigned char)ch);
+	return s;
+}
+
+// Shortens text with "..." so it fits in maxWidth. The font must already be set on vg.
+static std::string fitText(NVGcontext* vg, const std::string& s, float maxWidth) {
+	float b[4];
+	nvgTextBounds(vg, 0.f, 0.f, s.c_str(), NULL, b);
+	if (b[2] - b[0] <= maxWidth) return s;
+	std::string t = s;
+	while (!t.empty()) {
+		popLastUtf8Char(t);
+		std::string c = t + "...";
+		nvgTextBounds(vg, 0.f, 0.f, c.c_str(), NULL, b);
+		if (b[2] - b[0] <= maxWidth) return c;
+	}
+	return "";
+}
+
+// --- The LCD: four rows, one title per tune -------------------------------------------------------
+struct TuneDisplay : widget::Widget {
+	ABCSequencer* module = nullptr;
+
+	int rowAt(float y) {
+		int r = (int)(y / (box.size.y / SONG_COUNT));
+		return std::max(0, std::min(SONG_COUNT - 1, r));
+	}
+
+	void draw(const DrawArgs& args) override {
+		std::shared_ptr<window::Font> font = APP->window->uiFont;
+		if (!font) return;
+
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, 0.f, 0.f, box.size.x, box.size.y, 3.f);
+		nvgFillColor(args.vg, nvgRGB(0, 0, 0));
+		nvgFill(args.vg);
+
+		float rowH = box.size.y / SONG_COUNT;
+		nvgFontSize(args.vg, 12.5f);
+		nvgFontFaceId(args.vg, font->handle);
+		nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+
+		int playing = module ? module->playingSong.load() : 0;
+		bool active = module ? module->activeDisplay.load() : false;
+		int selected = module ? module->selectedSong : 0;
+
+		for (int i = 0; i < SONG_COUNT; i++) {
+			float y = i * rowH;
+			bool isSel = (i == selected);
+
+			if (isSel) {   // selected tune: inverted bar
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, 2.f, y + 1.f, box.size.x - 4.f, rowH - 2.f);
+				nvgFillColor(args.vg, nvgRGB(230, 232, 238));
+				nvgFill(args.vg);
+			}
+
+			// Title
+			std::string title;
+			bool empty = false;
+			if (module) {
+				empty = module->titles[i].empty();
+				title = empty ? "- EMPTY -" : upperAscii(module->titles[i]);
+			} else {
+				title = "TUNE " + std::to_string(i + 1);   // module browser preview
+			}
+			title = fitText(args.vg, title, box.size.x - 34.f);
+
+			NVGcolor textColor = isSel ? nvgRGB(0, 0, 0)
+			                   : (empty ? nvgRGB(95, 100, 110) : nvgRGB(235, 237, 242));
+			nvgFillColor(args.vg, textColor);
+			nvgText(args.vg, 22.f, y + rowH / 2.f, title.c_str(), NULL);
+
+			// Marker for the tune that plays / will play next
+			if (i == playing) {
+				float cy = y + rowH / 2.f;
+				nvgBeginPath(args.vg);
+				nvgMoveTo(args.vg, 8.f, cy - 4.f);
+				nvgLineTo(args.vg, 8.f, cy + 4.f);
+				nvgLineTo(args.vg, 15.f, cy);
+				nvgClosePath(args.vg);
+				nvgFillColor(args.vg, active ? nvgRGB(60, 210, 100) : nvgRGB(140, 146, 158));
+				nvgFill(args.vg);
+			}
+		}
+	}
+
+	void onButton(const ButtonEvent& e) override {
+		if (module && e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
+			int r = rowAt(e.pos.y);
+			module->selectedSong = r;     // paste/copy target
+			module->cueRequest = r;       // cue it for playback (ignored while playing)
+			e.consume(this);
+			return;
+		}
+		// Right-click etc. are not consumed, so the module's context menu still opens.
+		Widget::onButton(e);
+	}
+
+	// Ctrl+V / Ctrl+C while the mouse is over a row pastes into / copies from that row.
+	void onHoverKey(const HoverKeyEvent& e) override {
+		if (module && e.action == GLFW_PRESS && (e.mods & RACK_MOD_MASK) == RACK_MOD_CTRL) {
+			int r = rowAt(e.pos.y);
+			if (e.key == GLFW_KEY_V) {
+				module->selectedSong = r;
+				module->pasteFromClipboard(r);
+				e.consume(this);
+				return;
+			}
+			if (e.key == GLFW_KEY_C) {
+				module->selectedSong = r;
+				module->copyToClipboard(r);
+				e.consume(this);
+				return;
+			}
+		}
+		Widget::onHoverKey(e);
+	}
+};
+
+// --- Small readouts next to the Repeats and Next Tune controls ------------------------------------
+struct ReadoutDisplay : widget::Widget {
+	enum Kind { REPEATS, CURRENT_TUNE };
+	ABCSequencer* module = nullptr;
+	Kind kind = REPEATS;
+
+	void draw(const DrawArgs& args) override {
+		std::shared_ptr<window::Font> font = APP->window->uiFont;
+		if (!font) return;
+
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, 0.f, 0.f, box.size.x, box.size.y, 2.5f);
+		nvgFillColor(args.vg, nvgRGB(0, 0, 0));
+		nvgFill(args.vg);
+
+		std::string text;
+		bool dim = false;
+		if (kind == REPEATS) {
+			bool on = module ? module->params[ABCSequencer::REPEAT_PARAM].getValue() > .5f : false;
+			int c = module ? (int)std::round(module->params[ABCSequencer::REPEAT_COUNT_PARAM].getValue()) : 0;
+			c = std::max(0, std::min(3, c));
+			static const char* names[] = {"x2", "x3", "x4", "INF"};
+			text = on ? names[c] : "OFF";
+			dim = !on;
+		} else {
+			int p = module ? module->playingSong.load() : 0;
+			text = std::to_string(p + 1);
+		}
+
+		nvgFontSize(args.vg, 11.5f);
+		nvgFontFaceId(args.vg, font->handle);
+		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+		nvgFillColor(args.vg, dim ? nvgRGB(95, 100, 110) : nvgRGB(235, 237, 242));
+		nvgText(args.vg, box.size.x / 2.f, box.size.y / 2.f, text.c_str(), NULL);
+	}
+};
+
+// Returns the first of the two res/ files that exists (so either spelling of a logo name works).
+static std::string firstExistingRes(const std::string& a, const std::string& b) {
+	std::string pa = asset::plugin(pluginInstance, a);
+	if (system::isFile(pa)) return pa;
+	return asset::plugin(pluginInstance, b);
+}
+
+// Loads a logo into 'w' and places it in the lower left corner of the panel.
+// A logo whose size looks wrong (missing file, huge or non-finite) is hidden for good,
+// so a bad SVG can never cover the panel. The size is written to Rack's log.txt.
+static void setupLogo(widget::SvgWidget* w, const std::string& path, const Vec& panelSize) {
+	const float maxLogo = 60.f;   // the logos should be about 36 px (12.24 mm); anything over 60 px is wrong
+	// Distance from the left and bottom panel edges, in Rack pixels. 0 / 0 matches the Navigator module's logo spacing.
+	// To nudge the logo: increase marginLeft to move it right, increase marginBottom to move it up.
+	const float marginLeft = 36.f, marginBottom = 0.f;
+	w->setSvg(APP->window->loadSvg(path));
+	Vec sz = w->box.size;
+	INFO("ABCSequencer logo %s size %.1f x %.1f px", path.c_str(), sz.x, sz.y);
+	bool ok = std::isfinite(sz.x) && std::isfinite(sz.y)
+		&& sz.x > 1.f && sz.y > 1.f && sz.x <= maxLogo && sz.y <= maxLogo;
+	if (!ok) {
+		WARN("ABCSequencer logo %s ignored (unexpected size)", path.c_str());
+		w->visible = false;
+		w->box.size = Vec(0.f, 0.f);
+		return;
+	}
+	w->box.pos = Vec(marginLeft, panelSize.y - sz.y - marginBottom);
+}
+
+
+// Multiline ABC editor hosted in a Rack popup menu, without changing the 16HP panel.
+struct ABCPopupEditor : ui::TextField {
+    ABCSequencer* module = nullptr;
+    int tune = 0;
+    ABCPopupEditor() { multiline = true; box.size = Vec(520, 300); }
+    void onChange(const event::Change& e) override {
+        ui::TextField::onChange(e);
+        if (module) module->updateSong(tune, text);
+    }
+};
+
+// Export a single tune's text to an .abc file chosen by the user.
+static void exportABCTune(ABCSequencer* m, int tune) {
+    if (!m || tune < 0 || tune >= SONG_COUNT) return;
+    std::string name = string::f("tune-%d.abc", tune + 1);
+    osdialog_filters* filters = osdialog_filters_parse("ABC notation:abc");
+    char* path = osdialog_file(OSDIALOG_SAVE, NULL, name.c_str(), filters);
+    osdialog_filters_free(filters);
+    if (!path) return;
+    std::string filename(path);
+    free(path);
+    if (filename.size() < 4 || filename.substr(filename.size() - 4) != ".abc") filename += ".abc";
+    std::ofstream output(filename.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!output) { WARN("ABCSequencer: could not open export file %s", filename.c_str()); return; }
+    output << m->songs[tune];
+    if (!output.good()) WARN("ABCSequencer: failed writing %s", filename.c_str());
+}
+
+struct ABCExportItem : MenuItem {
+    ABCSequencer* module = nullptr;
+    int tune = 0;
+    void onAction(const event::Action& e) override {
+        if (module) exportABCTune(module, tune);
+    }
+};
+
+struct ABCEditorMenuItem : MenuItem {
+    ABCSequencer* module = nullptr;
+    int tune = 0;
+    Menu* createChildMenu() override {
+        Menu* menu = new Menu;
+        menu->addChild(createMenuLabel(string::f("Edit Tune %d", tune + 1)));
+        auto* editor = new ABCPopupEditor;
+        editor->module = module;
+        editor->tune = tune;
+        if (module) editor->setText(module->songs[tune]);
+        menu->addChild(editor);
+        auto* exportItem = new ABCExportItem;
+        exportItem->module = module;
+        exportItem->tune = tune;
+        exportItem->text = "Export to .abc file...";
+        menu->addChild(exportItem);
+        menu->addChild(createMenuLabel("Edits are saved to the patch automatically"));
+        return menu;
+    }
+};
+
+// EDIT button below the LCD. Opens the selected tune's editor at the button, not at the right-click location.
+struct ABCEditButton : ui::Button {
+    ABCSequencer* module = nullptr;
+    ABCEditButton() { text = "EDIT"; box.size = Vec(52, 23); }
+    void onAction(const event::Action& e) override {
+        ui::Button::onAction(e);
+        if (!module) return;
+        int tune = std::max(0, std::min(SONG_COUNT - 1, module->selectedSong));
+        Menu* menu = createMenu();
+        menu->box.pos = getAbsoluteOffset(Vec(0, box.size.y));
+        menu->addChild(createMenuLabel(string::f("Edit Tune %d", tune + 1)));
+        auto* editor = new ABCPopupEditor;
+        editor->module = module;
+        editor->tune = tune;
+        editor->setText(module->songs[tune]);
+        menu->addChild(editor);
+        auto* exportItem = new ABCExportItem;
+        exportItem->module = module;
+        exportItem->tune = tune;
+        exportItem->text = "Export to .abc file...";
+        menu->addChild(exportItem);
+        menu->addChild(createMenuLabel("Changes are stored in the patch"));
+    }
+};
+
+struct ABCSequencerWidget : ModuleWidget {
+	widget::SvgWidget* panelDark = nullptr;
+	widget::SvgWidget* panelLight = nullptr;
+	widget::SvgWidget* logoDark = nullptr;    // artwork for the dark panel
+	widget::SvgWidget* logoLight = nullptr;   // artwork for the light panel
+
+	ABCSequencerWidget(ABCSequencer* module) {
+		setModule(module);
+		INFO("ABCSequencer BUILD MARKER 16HP-v9 loaded");
+		// 16 HP wide (15 px per HP) x standard 380 px height
+		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
+
+		// Both panels are added first (so they sit behind everything else);
+		// step() shows only the one that matches the selected theme.
+		panelDark = new widget::SvgWidget;
+		panelDark->setSvg(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ABCSequencer-dark.svg")));
+		addChild(panelDark);
+		panelLight = new widget::SvgWidget;
+		panelLight->setSvg(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ABCSequencer-light.svg")));
+		addChild(panelLight);
+
+		// Logos, lower left (the files go in this plugin's res/ folder)
+		logoDark = new widget::SvgWidget;
+		setupLogo(logoDark, asset::plugin(pluginInstance, "res/logo-dark.svg"), box.size);
+		addChild(logoDark);
+		logoLight = new widget::SvgWidget;
+		setupLogo(logoLight, firstExistingRes("res/logo-light.svg", "res/logo-right.svg"), box.size);
+		addChild(logoLight);
+
+		addChild(createWidget<ScrewSilver>(Vec(RACK_GRID_WIDTH,0)));
+		addChild(createWidget<ScrewSilver>(Vec(box.size.x-2*RACK_GRID_WIDTH,0)));
+		addChild(createWidget<ScrewSilver>(Vec(RACK_GRID_WIDTH, RACK_GRID_HEIGHT - RACK_GRID_WIDTH)));
+		addChild(createWidget<ScrewSilver>(Vec(box.size.x-2*RACK_GRID_WIDTH, RACK_GRID_HEIGHT - RACK_GRID_WIDTH)));
+
+		// LCD: four tune titles
+		auto* lcd = new TuneDisplay;
+		lcd->module = module;
+		lcd->box.pos = Vec(8, 24);
+		lcd->box.size = Vec(224, 66);
+		addChild(lcd);
+        // Editor access under the LCD, to the right of the Copy/Paste Tunes label.
+        auto* editButton = new ABCEditButton;
+        editButton->module = module;
+        editButton->box.pos = Vec(174, 111);
+        addChild(editButton);
+
+		// Repeats: toggle, count knob, readout
+		addParam(createParamCentered<CKSS>(Vec(77,161),module,ABCSequencer::REPEAT_PARAM));
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(32,187),module,ABCSequencer::REPEAT_COUNT_PARAM));
+		auto* repeatsReadout = new ReadoutDisplay;
+		repeatsReadout->module = module; repeatsReadout->kind = ReadoutDisplay::REPEATS;
+		repeatsReadout->box.size = Vec(30, 16);
+		repeatsReadout->box.pos = Vec(62, 179);
+		addChild(repeatsReadout);
+
+		// Next Tune: Next button, continue-to-next toggle, current tune readout; Prev button
+		addParam(createParamCentered<LEDButton>(Vec(120,187),module,ABCSequencer::NEXT_PARAM));
+		addParam(createParamCentered<CKSS>(Vec(163,161),module,ABCSequencer::ADVANCE_PARAM));
+		auto* tuneReadout = new ReadoutDisplay;
+		tuneReadout->module = module; tuneReadout->kind = ReadoutDisplay::CURRENT_TUNE;
+		tuneReadout->box.size = Vec(30, 16);
+		tuneReadout->box.pos = Vec(148, 179);
+		addChild(tuneReadout);
+		addParam(createParamCentered<LEDButton>(Vec(208,187),module,ABCSequencer::PREV_PARAM));
+
+		// Transport buttons (above their jacks)
+		addParam(createParamCentered<LEDButton>(Vec(128,222),module,ABCSequencer::PLAY_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(168,222),module,ABCSequencer::RESET_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(208,222),module,ABCSequencer::STOP_PARAM));
+
+		// Status LEDs beside the Play / Reset / Stop labels
+		addChild(createLightCentered<SmallLight<GreenLight>>(Vec(143,248),module,ABCSequencer::PLAY_LIGHT));
+		addChild(createLightCentered<SmallLight<YellowLight>>(Vec(186,248),module,ABCSequencer::RESET_LIGHT));
+		addChild(createLightCentered<SmallLight<RedLight>>(Vec(225,248),module,ABCSequencer::STOP_LIGHT));
+
+		// Input jacks
+		addInput(createInputCentered<PJ301MPort>(Vec(26,279),module,ABCSequencer::PREV_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(58,279),module,ABCSequencer::NEXT_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(90,279),module,ABCSequencer::CLOCK_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(128,279),module,ABCSequencer::PLAY_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(168,279),module,ABCSequencer::RESET_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(208,279),module,ABCSequencer::STOP_INPUT));
+
+		// Outputs
+		addOutput(createOutputCentered<PJ301MPort>(Vec(128,345),module,ABCSequencer::PITCH_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(168,345),module,ABCSequencer::GATE_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(208,345),module,ABCSequencer::EOC_OUTPUT));
+	}
+
+	void step() override {
+		ABCSequencer* m = getModule<ABCSequencer>();
+		bool dark = m ? m->darkPanel : true;   // module browser preview uses the dark panel
+		if (panelDark) panelDark->visible = dark;
+		if (panelLight) panelLight->visible = !dark;
+		// A logo that setupLogo() rejected has zero size and stays hidden
+		if (logoDark) logoDark->visible = dark && logoDark->box.size.x > 0.f;
+		if (logoLight) logoLight->visible = !dark && logoLight->box.size.x > 0.f;
+		ModuleWidget::step();
+	}
+
+	void appendContextMenu(Menu* menu) override {
+		ABCSequencer* m = getModule<ABCSequencer>();
+		if (!m) return;
+
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("Panel theme"));
+		menu->addChild(createCheckMenuItem("Dark panel", "",
+			[=]() { return m->darkPanel; },
+			[=]() { m->darkPanel = true; }
+		));
+		menu->addChild(createCheckMenuItem("Light panel", "",
+			[=]() { return !m->darkPanel; },
+			[=]() { m->darkPanel = false; }
+		));
+
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("Tunes"));
+		for (int i = 0; i < SONG_COUNT; i++) {
+			std::string name = string::f("Tune %d: %s", i + 1,
+				m->titles[i].empty() ? "(empty)" : m->titles[i].c_str());
+			menu->addChild(createSubmenuItem(name, "", [=](Menu* sub) {
+				auto* editItem = new ABCEditorMenuItem;
+                editItem->module = m;
+                editItem->tune = i;
+                editItem->text = "Edit ABC (popup)";
+                editItem->rightText = RIGHT_ARROW;
+                sub->addChild(editItem);
+                sub->addChild(createMenuItem("Export .abc...", "", [=]() { exportABCTune(m, i); }));
+                sub->addChild(createMenuItem("Paste ABC from clipboard", "", [=]() {
+					m->selectedSong = i;
+					m->pasteFromClipboard(i);
+				}));
+				sub->addChild(createMenuItem("Copy ABC to clipboard", "", [=]() {
+					m->copyToClipboard(i);
+				}));
+				sub->addChild(createMenuItem("Clear tune", "", [=]() {
+					m->updateSong(i, "");
+				}));
+			}));
+		}
+	}
+};
+
+Model* modelABCSequencer=createModel<ABCSequencer,ABCSequencerWidget>("ABCSequencer");
