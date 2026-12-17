@@ -1,7 +1,8 @@
-// ABCSequencer BUILD MARKER: 16HP-v9 (dark/light panels, logos flush lower-left like Navigator)
+// ABCSequencer BUILD MARKER: 16HP-v12 (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
 #include <osdialog.h>
 #include <fstream>
+#include <iterator>
 #include <array>
 #include <vector>
 #include <memory>
@@ -487,7 +488,7 @@ struct TuneDisplay : widget::Widget {
 			} else {
 				title = "TUNE " + std::to_string(i + 1);   // module browser preview
 			}
-			title = fitText(args.vg, title, box.size.x - 34.f);
+			title = fitText(args.vg, title, box.size.x - (isSel ? 91.f : 34.f));
 
 			NVGcolor textColor = isSel ? nvgRGB(0, 0, 0)
 			                   : (empty ? nvgRGB(95, 100, 110) : nvgRGB(235, 237, 242));
@@ -495,22 +496,72 @@ struct TuneDisplay : widget::Widget {
 			nvgText(args.vg, 22.f, y + rowH / 2.f, title.c_str(), NULL);
 
 			// Marker for the tune that plays / will play next
-			if (i == playing) {
+			if (i == selected) {
 				float cy = y + rowH / 2.f;
 				nvgBeginPath(args.vg);
 				nvgMoveTo(args.vg, 8.f, cy - 4.f);
 				nvgLineTo(args.vg, 8.f, cy + 4.f);
 				nvgLineTo(args.vg, 15.f, cy);
 				nvgClosePath(args.vg);
-				nvgFillColor(args.vg, active ? nvgRGB(60, 210, 100) : nvgRGB(140, 146, 158));
+				nvgFillColor(args.vg, (active && i == playing) ? nvgRGB(35, 130, 65) : nvgRGB(140, 146, 158));
 				nvgFill(args.vg);
 			}
+            // Selected-row controls: up, down and delete. Drawn in the LCD itself.
+            if (isSel && module) {
+                float cy = y + rowH / 2.f;
+                const float xs[3] = {box.size.x - 56.f, box.size.x - 36.f, box.size.x - 16.f};
+                for (int k = 0; k < 3; ++k) {
+                    float x = xs[k];
+                    bool enabled = (k == 0 ? i > 0 : (k == 1 ? i < SONG_COUNT - 1 : !module->songs[i].empty()));
+                    nvgStrokeColor(args.vg, enabled ? nvgRGB(35, 45, 55) : nvgRGB(170, 175, 183));
+                    nvgStrokeWidth(args.vg, 1.8f);
+                    nvgLineCap(args.vg, NVG_ROUND);
+                    if (k < 2) {
+                        float dir = k == 0 ? 1.f : -1.f;
+                        nvgBeginPath(args.vg);
+                        nvgMoveTo(args.vg, x, cy + 4.f * dir);
+                        nvgLineTo(args.vg, x, cy - 4.f * dir);
+                        nvgMoveTo(args.vg, x - 3.5f, cy - .5f * dir);
+                        nvgLineTo(args.vg, x, cy - 4.f * dir);
+                        nvgLineTo(args.vg, x + 3.5f, cy - .5f * dir);
+                        nvgStroke(args.vg);
+                    } else {
+                        nvgBeginPath(args.vg);
+                        nvgRect(args.vg, x - 3.5f, cy - 2.5f, 7.f, 7.f);
+                        nvgMoveTo(args.vg, x - 5.f, cy - 4.f);
+                        nvgLineTo(args.vg, x + 5.f, cy - 4.f);
+                        nvgMoveTo(args.vg, x - 2.f, cy - 6.f);
+                        nvgLineTo(args.vg, x + 2.f, cy - 6.f);
+                        nvgStroke(args.vg);
+                    }
+                }
+            }
 		}
 	}
 
 	void onButton(const ButtonEvent& e) override {
 		if (module && e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
 			int r = rowAt(e.pos.y);
+            // Hit areas correspond to the three icons on the highlighted row.
+            if (r == module->selectedSong && e.pos.x >= box.size.x - 66.f) {
+                int action = e.pos.x < box.size.x - 46.f ? 0 :
+                             (e.pos.x < box.size.x - 26.f ? 1 : 2);
+                if (action == 2) module->updateSong(r, "");
+                else {
+                    int other = r + (action == 0 ? -1 : 1);
+                    // Do not reorder while the audio thread is playing.
+                    if (!module->activeDisplay.load() && other >= 0 && other < SONG_COUNT) {
+                        std::string first = module->songs[r];
+                        std::string second = module->songs[other];
+                        module->updateSong(r, second);
+                        module->updateSong(other, first);
+                        module->selectedSong = other;
+                        module->cueRequest = other;
+                    }
+                }
+                e.consume(this);
+                return;
+            }
 			module->selectedSong = r;     // paste/copy target
 			module->cueRequest = r;       // cue it for playback (ignored while playing)
 			e.consume(this);
@@ -520,8 +571,46 @@ struct TuneDisplay : widget::Widget {
 		Widget::onButton(e);
 	}
 
+	// File drops are delivered in LCD-local coordinates, so each row is a target.
+	void onPathDrop(const PathDropEvent& e) override {
+		if (!module || e.paths.empty()) { Widget::onPathDrop(e); return; }
+		int target = rowAt(e.pos.y);
+		for (const std::string& path : e.paths) {
+			std::string ext = path;
+			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+			if (ext.size() < 4 || ext.substr(ext.size() - 4) != ".abc") continue;
+			std::ifstream input(path.c_str(), std::ios::binary | std::ios::ate);
+			if (!input) continue;
+			std::streamoff length = input.tellg();
+			if (length <= 0 || length > 1024 * 1024) continue;
+			input.seekg(0, std::ios::beg);
+			std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+			if (input.bad() || text.empty()) continue;
+			module->updateSong(target, text);
+			module->selectedSong = target;
+			e.consume(this);
+			return;
+		}
+		Widget::onPathDrop(e);
+	}
+
+	void confirmClear(int row) {
+		if (!module || module->songs[row].empty()) return;
+		std::string message = string::f("Clear Tune %d? This removes the tune from this patch.\nThe original .abc file is not deleted.", row + 1);
+		if (osdialog_message(OSDIALOG_WARNING, OSDIALOG_OK_CANCEL, message.c_str()) == 1) {
+			module->updateSong(row, "");
+		}
+	}
+
 	// Ctrl+V / Ctrl+C while the mouse is over a row pastes into / copies from that row.
 	void onHoverKey(const HoverKeyEvent& e) override {
+		if (module && e.action == GLFW_PRESS && (e.key == GLFW_KEY_DELETE || e.key == GLFW_KEY_BACKSPACE)
+			&& (e.mods & RACK_MOD_MASK) == 0) {
+			int r = module->selectedSong;
+			confirmClear(r);
+			e.consume(this);
+			return;
+		}
 		if (module && e.action == GLFW_PRESS && (e.mods & RACK_MOD_MASK) == RACK_MOD_CTRL) {
 			int r = rowAt(e.pos.y);
 			if (e.key == GLFW_KEY_V) {
@@ -698,7 +787,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 	ABCSequencerWidget(ABCSequencer* module) {
 		setModule(module);
-		INFO("ABCSequencer BUILD MARKER 16HP-v9 loaded");
+		INFO("ABCSequencer BUILD MARKER 16HP-v12 loaded");
 		// 16 HP wide (15 px per HP) x standard 380 px height
 		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
 
