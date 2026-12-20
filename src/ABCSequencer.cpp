@@ -1,4 +1,4 @@
-// ABCSequencer BUILD MARKER: 16HP-v12 (corrected arrow directions, one-click LCD delete)
+// ABCSequencer BUILD MARKER: 16HP-v13.12 (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
 #include <osdialog.h>
 #include <fstream>
@@ -24,6 +24,8 @@ struct NoteEvent {
 struct Score {
 	std::vector<NoteEvent> events;
 	double beats = 0, bpm = 120;
+	bool hasTempo = false, hasKey = false;
+	std::array<bool,12> scale{};
 };
 
 static int pitchOf(char c, int octave, int accidental) {
@@ -129,8 +131,29 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 						}
 					}
 					score->bpm = std::max(10., std::min(500., bpm*multiplier));
+				score->hasTempo = true;
 				}
-			} else if (line[0] == 'K') key=keyAccidentals(value);
+			} else if (line[0] == 'K') {
+                key=keyAccidentals(value);
+                score->hasKey = !value.empty();
+                if (score->hasKey) {
+                    // The tonic and mode determine the pitch classes, not only the signature.
+                    const std::string notes="CDEFGAB";
+                    int root=(int)notes.find((char)std::toupper((unsigned char)value[0]));
+                    if (root>=0 && root<7) {
+                        static const int natural[7]={0,2,4,5,7,9,11};
+                        int tonic=natural[root];
+                        if (value.size()>1 && value[1]=='#') ++tonic;
+                        if (value.size()>1 && value[1]=='b') --tonic;
+                        std::string mode=value;
+                        std::transform(mode.begin(),mode.end(),mode.begin(),[](unsigned char c){return (char)std::tolower(c);});
+                        bool minor=mode.find("min")!=std::string::npos || (mode.size()>1 && mode[1]=='m' && mode.find("mix")==std::string::npos);
+                        const int majorSteps[]={0,2,4,5,7,9,11};
+                        const int minorSteps[]={0,2,3,5,7,8,10};
+                        for (int k=0;k<7;k++) score->scale[(tonic+(minor?minorSteps[k]:majorSteps[k])+24)%12]=true;
+                    } else score->hasKey=false;
+                }
+            }
 		} else {
 			size_t comment=line.find('%');
 			body += line.substr(0,comment); body += ' ';
@@ -227,8 +250,8 @@ struct ABCSequencer : Module {
 	enum ParamId { PLAY_PARAM, STOP_PARAM, RESET_PARAM, NEXT_PARAM, PREV_PARAM,
 		REPEAT_PARAM, REPEAT_COUNT_PARAM, ADVANCE_PARAM, PARAMS_LEN };
 	enum InputId { CLOCK_INPUT, PLAY_INPUT, STOP_INPUT, RESET_INPUT,
-		NEXT_INPUT, PREV_INPUT, INPUTS_LEN };
-	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, OUTPUTS_LEN };
+		NEXT_INPUT, PREV_INPUT, QUANT_INPUT, INPUTS_LEN };
+	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, CLOCK_OUTPUT, QUANT_OUTPUT, OUTPUTS_LEN };
 	enum LightId { PLAY_LIGHT, RESET_LIGHT, STOP_LIGHT, LIGHTS_LEN };
 
 	std::string songs[SONG_COUNT];
@@ -237,7 +260,8 @@ struct ABCSequencer : Module {
 	int selectedSong = 0;                           // the tune that copy/paste acts on (UI only)
 	bool darkPanel = true;                          // panel theme, saved with the patch
 	std::atomic<int> playingSong{0};                // the tune the sequencer will play / is playing
-	std::atomic<int> cueRequest{-1};                // set by the LCD, applied in process()
+	std::atomic<int> cueRequest{-1};
+	std::atomic<int> playTuneRequest{-1}; // LCD double-click transport request                // set by the LCD, applied in process()
 	std::atomic<bool> activeDisplay{false};         // running or waiting for clock (for the LCD marker)
 
 	dsp::SchmittTrigger playButton, stopButton, resetButton, nextButton, prevButton;
@@ -247,6 +271,11 @@ struct ABCSequencer : Module {
 	double beat=0, clockTime=0, clockPeriod=.5;
 	int clockPulses=0, completed=0;
 	float resetFlash=0.f;
+    bool previousExternalClock=false;
+    int externalPPQN=4;
+    float fallbackBPM=120.f;
+    double clockPhase=0.;
+    dsp::PulseGenerator clockPulse;
 
 	ABCSequencer() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -256,12 +285,15 @@ struct ABCSequencer : Module {
 		configSwitch(REPEAT_PARAM,0,1,0,"Repeats",{"Off","On"});
 		configSwitch(REPEAT_COUNT_PARAM,0,3,0,"Repeat count",{"2","3","4","Infinite"});
 		configSwitch(ADVANCE_PARAM,0,1,0,"Continue to next tune",{"Off","On"});
-		configInput(CLOCK_INPUT,"Clock (one pulse per quarter note)");
+		configInput(CLOCK_INPUT,"External clock (4 or 24 PPQN)");
+        configInput(QUANT_INPUT,"Polyphonic quantizer V/oct");
 		configInput(PLAY_INPUT,"Play trigger"); configInput(STOP_INPUT,"Stop trigger");
 		configInput(RESET_INPUT,"Reset trigger"); configInput(NEXT_INPUT,"Next tune trigger");
 		configInput(PREV_INPUT,"Previous tune trigger");
 		configOutput(PITCH_OUTPUT,"Polyphonic pitch (V/oct)");
 		configOutput(GATE_OUTPUT,"Polyphonic gate"); configOutput(EOC_OUTPUT,"End of cycle trigger");
+        configOutput(CLOCK_OUTPUT,"Internal clock, 4 PPQN");
+        configOutput(QUANT_OUTPUT,"Key-quantized polyphonic V/oct");
 		for (int i=0;i<SONG_COUNT;i++) scores[i]=parseABC("");
 	}
 
@@ -301,6 +333,8 @@ struct ABCSequencer : Module {
 		json_object_set_new(root,"songs",arr);
 		json_object_set_new(root,"selectedSong",json_integer(selectedSong));
 		json_object_set_new(root,"darkPanel",json_boolean(darkPanel));
+        json_object_set_new(root,"externalPPQN",json_integer(externalPPQN));
+        json_object_set_new(root,"fallbackBPM",json_real(fallbackBPM));
 		return root;
 	}
 
@@ -317,28 +351,62 @@ struct ABCSequencer : Module {
 		if (json_is_integer(v)) selectedSong=std::max(0,std::min(SONG_COUNT-1,(int)json_integer_value(v)));
 		json_t* dark=json_object_get(root,"darkPanel");
 		if (dark) darkPanel=json_is_true(dark);
-		playingSong=selectedSong;
+		json_t* ppqn=json_object_get(root,"externalPPQN");
+        if (json_is_integer(ppqn)) externalPPQN=json_integer_value(ppqn)==24?24:4;
+        json_t* bpm=json_object_get(root,"fallbackBPM");
+        if (json_is_number(bpm)) fallbackBPM=std::max(20.f,std::min(300.f,(float)json_number_value(bpm)));
+        playingSong=selectedSong;
 	}
 
 	void process(const ProcessArgs& args) override {
-		bool play=playButton.process(params[PLAY_PARAM].getValue()) || playCV.process(inputs[PLAY_INPUT].getVoltage());
-		bool stop=stopButton.process(params[STOP_PARAM].getValue()) || stopCV.process(inputs[STOP_INPUT].getVoltage());
-		bool reset=resetButton.process(params[RESET_PARAM].getValue()) || resetCV.process(inputs[RESET_INPUT].getVoltage());
-		bool next=nextButton.process(params[NEXT_PARAM].getValue()) || nextCV.process(inputs[NEXT_INPUT].getVoltage());
-		bool prev=prevButton.process(params[PREV_PARAM].getValue()) || prevCV.process(inputs[PREV_INPUT].getVoltage());
+		bool playBtn=playButton.process(params[PLAY_PARAM].getValue());
+        bool playTrig=playCV.process(inputs[PLAY_INPUT].getVoltage());
+        bool play=playBtn || playTrig;
+		bool stopBtn=stopButton.process(params[STOP_PARAM].getValue());
+        bool stopTrig=stopCV.process(inputs[STOP_INPUT].getVoltage());
+        bool stop=stopBtn || stopTrig;
+		bool resetBtn=resetButton.process(params[RESET_PARAM].getValue());
+        bool resetTrig=resetCV.process(inputs[RESET_INPUT].getVoltage());
+        bool reset=resetBtn || resetTrig;
+		bool nextBtn=nextButton.process(params[NEXT_PARAM].getValue());
+        bool nextTrig=nextCV.process(inputs[NEXT_INPUT].getVoltage());
+        bool next=nextBtn || nextTrig;
+		bool prevBtn=prevButton.process(params[PREV_PARAM].getValue());
+        bool prevTrig=prevCV.process(inputs[PREV_INPUT].getVoltage());
+        bool prev=prevBtn || prevTrig;
 		bool external=inputs[CLOCK_INPUT].isConnected();
+        static_assert(SONG_COUNT == 4, "Unexpected song count");
+        if (external != previousExternalClock) {
+            clockPulses=0;
+            clockTime=0.;
+            clockPeriod=.5 / externalPPQN;
+            clockTrigger.reset();
+            previousExternalClock=external;
+            if (running && external) {running=false; pendingStart=true;}
+            else if (pendingStart && !external) {pendingStart=false; running=true;}
+        }
 		clockTime+=args.sampleTime;
-		bool tick=clockTrigger.process(inputs[CLOCK_INPUT].getVoltage());
+		bool tick=external && clockTrigger.process(inputs[CLOCK_INPUT].getVoltage());
 		if (external && tick) {
-			if (clockPulses>0 && clockTime>.002 && clockTime<10.) clockPeriod=clockTime;
+			if (clockPulses>0 && clockTime>.0005 && clockTime<10.) clockPeriod=clockTime;
 			clockTime=0.; ++clockPulses;
 		}
-		if (stop) {running=false; pendingStart=false;}
-		if (reset) {beat=0; completed=0; running=false; pendingStart=false; resetFlash=.12f;}
+		if (stop) {running=false; pendingStart=false; clockPhase=0.;}
+		if (reset) {beat=0; completed=0; running=false; pendingStart=false; resetFlash=.12f; clockPhase=0.;}
 
 		// A click on the LCD cues that tune, but never interrupts playback.
 		int cue=cueRequest.exchange(-1);
 		if (cue>=0 && cue<SONG_COUNT && !running) {playingSong=cue; beat=0; completed=0;}
+        int requestedTune=playTuneRequest.exchange(-1);
+        if (requestedTune>=0 && requestedTune<SONG_COUNT) {
+            auto requestedScore=std::atomic_load(&scores[requestedTune]);
+            if (requestedScore && requestedScore->beats>0) {
+                playingSong=requestedTune;
+                beat=0; completed=0; clockPhase=0.;
+                running=!external; pendingStart=external;
+                if (!external) clockPulse.trigger(.001f);
+            }
+        }
 
 		int ps=playingSong.load();
 		if (next || prev) {
@@ -349,14 +417,16 @@ struct ABCSequencer : Module {
 		}
 		if (play) {
 			beat=0; completed=0;
-			running=!external; pendingStart=external;
+			running=!external; pendingStart=external; clockPhase=0.;
+            if (!external) clockPulse.trigger(.001f);
 		}
 		if (external && tick && pendingStart) {
 			pendingStart=false; running=true; beat=0;
 		}
+        ps=playingSong.load();
 		auto score=std::atomic_load(&scores[ps]);
 		if (running && score && score->beats>0) {
-			double period=external ? clockPeriod : 60./score->bpm;
+			double period=external ? clockPeriod*externalPPQN : 60./(score->hasTempo ? score->bpm : fallbackBPM);
 			if (period<.001) period=.5;
 			// Detect current event before advancing, to play the first note immediately.
 			std::array<float,16> volts{};
@@ -399,6 +469,32 @@ struct ABCSequencer : Module {
 			outputs[GATE_OUTPUT].setVoltage(0);
 			if (running) running=false;   // the selected tune is empty: nothing to play
 		}
+        // Independent polyphonic quantizer. No K: means exact passthrough.
+        auto keyScore=std::atomic_load(&scores[playingSong.load()]);
+        int qc=inputs[QUANT_INPUT].isConnected()?inputs[QUANT_INPUT].getChannels():0;
+        outputs[QUANT_OUTPUT].setChannels(std::max(1,qc));
+        for(int ch=0;ch<std::max(1,qc);ch++) {
+            float v=qc?inputs[QUANT_INPUT].getVoltage(ch):0.f;
+            if(qc && keyScore && keyScore->hasKey) {
+                int nearest=0; float distance=1e9f;
+                int semitone=(int)std::round(v*12.f);
+                for(int k=semitone-12;k<=semitone+12;k++) {
+                    if(!keyScore->scale[((k%12)+12)%12]) continue;
+                    float d=std::abs(v*12.f-k);
+                    if(d<distance) {distance=d; nearest=k;}
+                }
+                if(distance<1e8f) v=nearest/12.f;
+            }
+            outputs[QUANT_OUTPUT].setVoltage(v,ch);
+        }
+        // Internal clock: 4 PPQN, 10V 1ms pulses, silent with external clock.
+        bool clockEnabled=running && !external && score && score->beats>0;
+        if(clockEnabled) {
+            double bpm=score->hasTempo?score->bpm:fallbackBPM;
+            clockPhase+=args.sampleTime*bpm*4./60.;
+            if(clockPhase>=1.) {clockPhase-=std::floor(clockPhase); clockPulse.trigger(.001f);}
+        } else clockPhase=0.;
+        outputs[CLOCK_OUTPUT].setVoltage((clockEnabled && clockPulse.process(args.sampleTime))?10.f:0.f);
 		outputs[EOC_OUTPUT].setVoltage(eocPulse.process(args.sampleTime)?10.f:0.f);
 
 		// Status LEDs
@@ -444,6 +540,8 @@ static std::string fitText(NVGcontext* vg, const std::string& s, float maxWidth)
 // --- The LCD: four rows, one title per tune -------------------------------------------------------
 struct TuneDisplay : widget::Widget {
 	ABCSequencer* module = nullptr;
+    double lastClickTime=-1.;
+    int lastClickRow=-1;
 
 	int rowAt(float y) {
 		int r = (int)(y / (box.size.y / SONG_COUNT));
@@ -471,8 +569,9 @@ struct TuneDisplay : widget::Widget {
 		for (int i = 0; i < SONG_COUNT; i++) {
 			float y = i * rowH;
 			bool isSel = (i == selected);
+			bool isHighlighted = (i == (active ? playing : selected));
 
-			if (isSel) {   // selected tune: inverted bar
+			if (isHighlighted) {   // highlight the playing tune while active
 				nvgBeginPath(args.vg);
 				nvgRect(args.vg, 2.f, y + 1.f, box.size.x - 4.f, rowH - 2.f);
 				nvgFillColor(args.vg, nvgRGB(230, 232, 238));
@@ -490,13 +589,13 @@ struct TuneDisplay : widget::Widget {
 			}
 			title = fitText(args.vg, title, box.size.x - (isSel ? 91.f : 34.f));
 
-			NVGcolor textColor = isSel ? nvgRGB(0, 0, 0)
+			NVGcolor textColor = isHighlighted ? nvgRGB(0, 0, 0)
 			                   : (empty ? nvgRGB(95, 100, 110) : nvgRGB(235, 237, 242));
 			nvgFillColor(args.vg, textColor);
 			nvgText(args.vg, 22.f, y + rowH / 2.f, title.c_str(), NULL);
 
 			// Marker for the tune that plays / will play next
-			if (i == selected) {
+			if (isHighlighted) {
 				float cy = y + rowH / 2.f;
 				nvgBeginPath(args.vg);
 				nvgMoveTo(args.vg, 8.f, cy - 4.f);
@@ -513,7 +612,7 @@ struct TuneDisplay : widget::Widget {
                 for (int k = 0; k < 3; ++k) {
                     float x = xs[k];
                     bool enabled = (k == 0 ? i > 0 : (k == 1 ? i < SONG_COUNT - 1 : !module->songs[i].empty()));
-                    nvgStrokeColor(args.vg, enabled ? nvgRGB(35, 45, 55) : nvgRGB(170, 175, 183));
+                    nvgStrokeColor(args.vg, isHighlighted ? (enabled ? nvgRGB(35, 45, 55) : nvgRGB(170, 175, 183)) : (enabled ? nvgRGB(220, 224, 232) : nvgRGB(95, 100, 110)));
                     nvgStrokeWidth(args.vg, 1.8f);
                     nvgLineCap(args.vg, NVG_ROUND);
                     if (k < 2) {
@@ -563,7 +662,14 @@ struct TuneDisplay : widget::Widget {
                 return;
             }
 			module->selectedSong = r;     // paste/copy target
-			module->cueRequest = r;       // cue it for playback (ignored while playing)
+            double now=glfwGetTime();
+            bool doubleClick=(r==lastClickRow && lastClickTime>=0. && now-lastClickTime<=0.35);
+            lastClickRow=doubleClick ? -1 : r;
+            lastClickTime=doubleClick ? -1. : now;
+            if (doubleClick && !module->songs[r].empty())
+                module->playTuneRequest.store(r); // audio thread handles transport
+            else
+                module->cueRequest = r; // single click cues, does not interrupt playback
 			e.consume(this);
 			return;
 		}
@@ -779,6 +885,19 @@ struct ABCEditButton : ui::Button {
     }
 };
 
+struct BPMEntry : ui::TextField {
+    ABCSequencer* module = nullptr;
+    BPMEntry() { box.size = Vec(170, 24); }
+    void onChange(const event::Change& e) override {
+        ui::TextField::onChange(e);
+        if (!module) return;
+        char* end = nullptr;
+        double value = std::strtod(text.c_str(), &end);
+        if (end != text.c_str() && *end == '\0' && value >= 20. && value <= 300.)
+            module->fallbackBPM = (float)value;
+    }
+};
+
 struct ABCSequencerWidget : ModuleWidget {
 	widget::SvgWidget* panelDark = nullptr;
 	widget::SvgWidget* panelLight = nullptr;
@@ -787,7 +906,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 	ABCSequencerWidget(ABCSequencer* module) {
 		setModule(module);
-		INFO("ABCSequencer BUILD MARKER 16HP-v12 loaded");
+		INFO("ABCSequencer BUILD MARKER 16HP-v13.12 loaded");
 		// 16 HP wide (15 px per HP) x standard 380 px height
 		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
 
@@ -822,50 +941,53 @@ struct ABCSequencerWidget : ModuleWidget {
         // Editor access under the LCD, to the right of the Copy/Paste Tunes label.
         auto* editButton = new ABCEditButton;
         editButton->module = module;
-        editButton->box.pos = Vec(174, 111);
+        editButton->box.pos = Vec(174, 98);
         addChild(editButton);
 
 		// Repeats: toggle, count knob, readout
-		addParam(createParamCentered<CKSS>(Vec(77,161),module,ABCSequencer::REPEAT_PARAM));
-		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(32,187),module,ABCSequencer::REPEAT_COUNT_PARAM));
+		addParam(createParamCentered<CKSS>(Vec(77,139),module,ABCSequencer::REPEAT_PARAM));
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(32,166),module,ABCSequencer::REPEAT_COUNT_PARAM));
 		auto* repeatsReadout = new ReadoutDisplay;
 		repeatsReadout->module = module; repeatsReadout->kind = ReadoutDisplay::REPEATS;
 		repeatsReadout->box.size = Vec(30, 16);
-		repeatsReadout->box.pos = Vec(62, 179);
+		repeatsReadout->box.pos = Vec(62, 158);
 		addChild(repeatsReadout);
 
 		// Next Tune: Next button, continue-to-next toggle, current tune readout; Prev button
-		addParam(createParamCentered<LEDButton>(Vec(120,187),module,ABCSequencer::NEXT_PARAM));
-		addParam(createParamCentered<CKSS>(Vec(163,161),module,ABCSequencer::ADVANCE_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(120,166),module,ABCSequencer::PREV_PARAM));
+		addParam(createParamCentered<CKSS>(Vec(163,139),module,ABCSequencer::ADVANCE_PARAM));
 		auto* tuneReadout = new ReadoutDisplay;
 		tuneReadout->module = module; tuneReadout->kind = ReadoutDisplay::CURRENT_TUNE;
 		tuneReadout->box.size = Vec(30, 16);
-		tuneReadout->box.pos = Vec(148, 179);
+		tuneReadout->box.pos = Vec(148, 158);
 		addChild(tuneReadout);
-		addParam(createParamCentered<LEDButton>(Vec(208,187),module,ABCSequencer::PREV_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(208,166),module,ABCSequencer::NEXT_PARAM));
 
 		// Transport buttons (above their jacks)
-		addParam(createParamCentered<LEDButton>(Vec(128,222),module,ABCSequencer::PLAY_PARAM));
-		addParam(createParamCentered<LEDButton>(Vec(168,222),module,ABCSequencer::RESET_PARAM));
-		addParam(createParamCentered<LEDButton>(Vec(208,222),module,ABCSequencer::STOP_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(128,195),module,ABCSequencer::PLAY_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(168,195),module,ABCSequencer::RESET_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(208,195),module,ABCSequencer::STOP_PARAM));
 
 		// Status LEDs beside the Play / Reset / Stop labels
-		addChild(createLightCentered<SmallLight<GreenLight>>(Vec(143,248),module,ABCSequencer::PLAY_LIGHT));
-		addChild(createLightCentered<SmallLight<YellowLight>>(Vec(186,248),module,ABCSequencer::RESET_LIGHT));
-		addChild(createLightCentered<SmallLight<RedLight>>(Vec(225,248),module,ABCSequencer::STOP_LIGHT));
+		addChild(createLightCentered<SmallLight<GreenLight>>(Vec(151,220),module,ABCSequencer::PLAY_LIGHT));
+		addChild(createLightCentered<SmallLight<YellowLight>>(Vec(191,220),module,ABCSequencer::RESET_LIGHT));
+		addChild(createLightCentered<SmallLight<RedLight>>(Vec(226,220),module,ABCSequencer::STOP_LIGHT));
 
 		// Input jacks
-		addInput(createInputCentered<PJ301MPort>(Vec(26,279),module,ABCSequencer::PREV_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(58,279),module,ABCSequencer::NEXT_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(90,279),module,ABCSequencer::CLOCK_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(128,279),module,ABCSequencer::PLAY_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(168,279),module,ABCSequencer::RESET_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(208,279),module,ABCSequencer::STOP_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(26,240),module,ABCSequencer::PREV_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(62,240),module,ABCSequencer::NEXT_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(98,240),module,ABCSequencer::CLOCK_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(134,240),module,ABCSequencer::PLAY_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(170,240),module,ABCSequencer::RESET_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(206,240),module,ABCSequencer::STOP_INPUT));
 
+        addInput(createInputCentered<PJ301MPort>(Vec(35,315),module,ABCSequencer::QUANT_INPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(73,315),module,ABCSequencer::QUANT_OUTPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(150,300),module,ABCSequencer::CLOCK_OUTPUT));
 		// Outputs
-		addOutput(createOutputCentered<PJ301MPort>(Vec(128,345),module,ABCSequencer::PITCH_OUTPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(168,345),module,ABCSequencer::GATE_OUTPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(208,345),module,ABCSequencer::EOC_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(150,345),module,ABCSequencer::PITCH_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(192,345),module,ABCSequencer::GATE_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(192,300),module,ABCSequencer::EOC_OUTPUT));
 	}
 
 	void step() override {
@@ -895,6 +1017,14 @@ struct ABCSequencerWidget : ModuleWidget {
 		));
 
 		menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("External clock resolution"));
+        menu->addChild(createCheckMenuItem("4 PPQN", "", [=](){return m->externalPPQN==4;}, [=](){m->externalPPQN=4;}));
+        menu->addChild(createCheckMenuItem("24 PPQN", "", [=](){return m->externalPPQN==24;}, [=](){m->externalPPQN=24;}));
+        menu->addChild(createMenuLabel(string::f("Fallback BPM: %.0f",m->fallbackBPM)));
+        auto* bpmEntry = new BPMEntry;
+        bpmEntry->module = m;
+        bpmEntry->setText(string::f("%.0f",m->fallbackBPM));
+        menu->addChild(bpmEntry);
 		menu->addChild(createMenuLabel("Tunes"));
 		for (int i = 0; i < SONG_COUNT; i++) {
 			std::string name = string::f("Tune %d: %s", i + 1,
