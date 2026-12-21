@@ -1,4 +1,4 @@
-// ABCSequencer BUILD MARKER: 16HP-v13.26 (corrected arrow directions, one-click LCD delete)
+// ABCSequencer BUILD MARKER: 16HP-v13.27 (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
 #include <osdialog.h>
 #include <fstream>
@@ -392,6 +392,7 @@ struct ABCSequencer : Module {
     int listStartSong=0; // first tune of the current playback run
     bool previousExternalClock=false;
     int externalPPQN=1; // default for new modules; saved patches retain 4/24
+    std::atomic<int> keyOutputOctave{0}; // tonic output octave, default 0
     float fallbackBPM=120.f;
     double clockPhase=0.;
     dsp::PulseGenerator clockPulse;
@@ -413,7 +414,7 @@ struct ABCSequencer : Module {
 		configOutput(GATE_OUTPUT,"Polyphonic gate"); configOutput(EOC_OUTPUT,"End of cycle trigger");
         configOutput(CLOCK_OUTPUT,"Clock: external passthrough or internal 4 PPQN");
         configOutput(QUANT_OUTPUT,"Key-quantized polyphonic V/oct");
-        configOutput(KEY_OUTPUT,"Key tonic octave 0 (V/oct)");
+        configOutput(KEY_OUTPUT,"Key tonic (selectable octave, V/oct)");
 		for (int i=0;i<SONG_COUNT;i++) scores[i]=parseABC("");
 	}
 
@@ -456,6 +457,7 @@ struct ABCSequencer : Module {
         json_object_set_new(root,"eocMode",json_integer(eocMode.load()));
         json_object_set_new(root,"stopAtEndOfList",json_boolean(stopAtEndOfList));
         json_object_set_new(root,"externalPPQN",json_integer(externalPPQN));
+        json_object_set_new(root,"keyOutputOctave",json_integer(keyOutputOctave.load()));
         json_object_set_new(root,"fallbackBPM",json_real(fallbackBPM));
 		return root;
 	}
@@ -479,6 +481,8 @@ struct ABCSequencer : Module {
         if (endMode) stopAtEndOfList=json_is_true(endMode);
         json_t* ppqn=json_object_get(root,"externalPPQN");
         if (json_is_integer(ppqn)) externalPPQN=(json_integer_value(ppqn)==24 || json_integer_value(ppqn)==4)?(int)json_integer_value(ppqn):1;
+        json_t* oct=json_object_get(root,"keyOutputOctave");
+        if (json_is_integer(oct)) keyOutputOctave.store(std::max(-4,std::min(4,(int)json_integer_value(oct))));
         json_t* bpm=json_object_get(root,"fallbackBPM");
         if (json_is_number(bpm)) fallbackBPM=std::max(20.f,std::min(300.f,(float)json_number_value(bpm)));
         playingSong=selectedSong;
@@ -638,7 +642,7 @@ struct ABCSequencer : Module {
         auto keyScore=std::atomic_load(&scores[playingSong.load()]);
         // C4 is 0 V, so tonic at octave 0 is (MIDI 12 + tonic - 60)/12.
         outputs[KEY_OUTPUT].setVoltage((keyScore && keyScore->keyTonic>=0) ?
-            (keyScore->keyTonic-48)/12.f : 0.f);
+            (keyScore->keyTonic-48)/12.f + (float)keyOutputOctave.load() : 0.f);
         int qc=inputs[QUANT_INPUT].isConnected()?inputs[QUANT_INPUT].getChannels():0;
         outputs[QUANT_OUTPUT].setChannels(std::max(1,qc));
         for(int ch=0;ch<std::max(1,qc);ch++) {
@@ -1100,7 +1104,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 	ABCSequencerWidget(ABCSequencer* module) {
 		setModule(module);
-		INFO("ABCSequencer BUILD MARKER 16HP-v13.26 loaded");
+		INFO("ABCSequencer BUILD MARKER 16HP-v13.27 loaded");
 		// 16 HP wide (15 px per HP) x standard 380 px height
 		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
 
@@ -1237,6 +1241,13 @@ struct ABCSequencerWidget : ModuleWidget {
                 sub->addChild(createCheckMenuItem(labels[mode], "",
                     [=](){return m->eocMode.load()==mode;},
                     [=](){m->eocMode.store(mode);}));
+        }));
+        menu->addChild(createSubmenuItem("Key tonic output octave", "", [=](Menu* sub) {
+            for (int octave=-4; octave<=4; ++octave) {
+                sub->addChild(createCheckMenuItem(string::f("Octave %d", octave), "",
+                    [=](){ return m->keyOutputOctave.load()==octave; },
+                    [=](){ m->keyOutputOctave.store(octave); }));
+            }
         }));
         menu->addChild(createMenuLabel("Tunes"));
 		for (int i = 0; i < SONG_COUNT; i++) {
