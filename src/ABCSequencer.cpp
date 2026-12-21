@@ -1,4 +1,4 @@
-// ABCSequencer BUILD MARKER: 16HP-v13.12 (corrected arrow directions, one-click LCD delete)
+// ABCSequencer BUILD MARKER: 16HP-v13.23 (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
 #include <osdialog.h>
 #include <fstream>
@@ -24,6 +24,7 @@ struct NoteEvent {
 struct Score {
 	std::vector<NoteEvent> events;
 	double beats = 0, bpm = 120;
+    std::vector<double> abcRepeatBeats;
 	bool hasTempo = false, hasKey = false;
 	std::array<bool,12> scale{};
 };
@@ -93,6 +94,91 @@ static std::array<int,7> keyAccidentals(std::string name) {
 	return result;
 }
 
+// Strict diatonic mode parser. Invalid keys leave quantization in passthrough.
+static bool parseModalKey(std::string value, std::array<bool,12>& scale) {
+    scale.fill(false);
+    size_t comment=value.find('%'); if(comment!=std::string::npos) value.resize(comment);
+    size_t i=0;
+    while(i<value.size() && std::isspace((unsigned char)value[i])) ++i;
+    if(i>=value.size()) return false;
+    char note=(char)std::toupper((unsigned char)value[i++]);
+    const std::string names="CDEFGAB";
+    size_t index=names.find(note);
+    if(index==std::string::npos) return false;
+    static const int natural[]={0,2,4,5,7,9,11};
+    int tonic=natural[index];
+    if(i<value.size() && (value[i]=='#' || value[i]=='b' || value[i]=='B')) tonic+=value[i++]=='#'?1:-1;
+    while(i<value.size() && std::isspace((unsigned char)value[i])) ++i;
+    std::string mode;
+    for(;i<value.size();++i) {
+        unsigned char c=(unsigned char)value[i];
+        if(std::isspace(c)) continue;
+        if(!std::isalpha(c)) return false;
+        mode+=(char)std::tolower(c);
+    }
+    int m=-1;
+    if(mode.empty() || mode=="maj" || mode=="major" || mode=="ion" || mode=="ionian") m=0;
+    else if(mode=="dor" || mode=="dorian") m=1;
+    else if(mode=="phr" || mode=="phrygian") m=2;
+    else if(mode=="lyd" || mode=="lydian") m=3;
+    else if(mode=="mix" || mode=="mixolydian" || mode=="modal") m=4;
+    else if(mode=="min" || mode=="minor" || mode=="m" || mode=="aeo" || mode=="aeolian") m=5;
+    else if(mode=="loc" || mode=="locrian") m=6;
+    if(m<0) return false;
+    static const int steps[7][7]={{0,2,4,5,7,9,11},{0,2,3,5,7,9,10},
+        {0,1,3,5,7,8,10},{0,2,4,6,7,9,11},{0,2,4,5,7,9,10},
+        {0,2,3,5,7,8,10},{0,1,3,5,6,8,10}};
+    for(int k=0;k<7;++k) scale[(tonic+steps[m][k]+24)%12]=true;
+    return true;
+}
+// Expand standard ABC repeat bars before note parsing. Each repeat is expanded
+// exactly once; jumps mark where the second pass begins for EOC generation.
+// Handles |: :|, :| without opener, ::, and [1 / [2 alternate endings.
+static std::string expandABCRepeats(const std::string& body, std::vector<size_t>& jumps) {
+    std::string out;
+    size_t sectionStart=0;
+    size_t firstEnding=std::string::npos;
+    std::string firstPass;
+    bool awaitingSecond=false;
+    for(size_t i=0;i<body.size();) {
+        if(i+1<body.size() && body.compare(i,2,"|:")==0) {
+            sectionStart=out.size(); firstEnding=std::string::npos;
+            i+=2; continue;
+        }
+        if(i+1<body.size() && body.compare(i,2,"[1")==0) {
+            firstEnding=out.size(); i+=2; continue;
+        }
+        if(i+1<body.size() && body.compare(i,2,"[2")==0) {
+            // A second ending belongs only to the second pass.
+            i+=2; awaitingSecond=false; continue;
+        }
+        if(i+1<body.size() && (body.compare(i,2,":|")==0 || body.compare(i,2,"::")==0)) {
+            bool doubleRepeat=body.compare(i,2,"::")==0;
+            size_t end=out.size();
+            size_t commonEnd=firstEnding==std::string::npos?end:firstEnding;
+            std::string common=out.substr(sectionStart,commonEnd-sectionStart);
+            std::string ending=firstEnding==std::string::npos?std::string():out.substr(firstEnding,end-firstEnding);
+            // The first pass is already present in out. Append the second pass.
+            if(!common.empty() || !ending.empty()) {
+                jumps.push_back(out.size());
+                out+=common;
+                if(firstEnding==std::string::npos) out+=ending;
+            }
+            i+=2;
+            // :|2 and |2 introduce the alternate second ending.
+            if(i<body.size() && body[i]=='2') ++i;
+            sectionStart=out.size(); firstEnding=std::string::npos;
+            awaitingSecond=true;
+            if(doubleRepeat) sectionStart=out.size();
+            continue;
+        }
+        if(i+1<body.size() && body.compare(i,2,"|2")==0 && awaitingSecond) {
+            i+=2; awaitingSecond=false; continue;
+        }
+        out+=body[i++];
+    }
+    return out;
+}
 static std::shared_ptr<const Score> parseABC(const std::string& text) {
 	auto score = std::make_shared<Score>();
 	double unit = .5; // ABC default L:1/8, in quarter-note beats
@@ -105,7 +191,7 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 		size_t end = text.find('\n', pos);
 		if (end == std::string::npos) end = text.size();
 		std::string line = text.substr(pos, end-pos);
-		if (line.size() >= 2 && line[1] == ':') {
+		if (line.size() >= 2 && std::isalpha((unsigned char)line[0]) && line[1] == ':') {
 			std::string value = line.substr(2);
 			while (!value.empty() && std::isspace((unsigned char)value[0])) value.erase(0,1);
 			while (!value.empty() && std::isspace((unsigned char)value.back())) value.pop_back();
@@ -134,25 +220,9 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 				score->hasTempo = true;
 				}
 			} else if (line[0] == 'K') {
-                key=keyAccidentals(value);
-                score->hasKey = !value.empty();
-                if (score->hasKey) {
-                    // The tonic and mode determine the pitch classes, not only the signature.
-                    const std::string notes="CDEFGAB";
-                    int root=(int)notes.find((char)std::toupper((unsigned char)value[0]));
-                    if (root>=0 && root<7) {
-                        static const int natural[7]={0,2,4,5,7,9,11};
-                        int tonic=natural[root];
-                        if (value.size()>1 && value[1]=='#') ++tonic;
-                        if (value.size()>1 && value[1]=='b') --tonic;
-                        std::string mode=value;
-                        std::transform(mode.begin(),mode.end(),mode.begin(),[](unsigned char c){return (char)std::tolower(c);});
-                        bool minor=mode.find("min")!=std::string::npos || (mode.size()>1 && mode[1]=='m' && mode.find("mix")==std::string::npos);
-                        const int majorSteps[]={0,2,4,5,7,9,11};
-                        const int minorSteps[]={0,2,3,5,7,8,10};
-                        for (int k=0;k<7;k++) score->scale[(tonic+(minor?minorSteps[k]:majorSteps[k])+24)%12]=true;
-                    } else score->hasKey=false;
-                }
+                  score->hasKey=parseModalKey(value,score->scale);
+                  // Preserve existing ABC note spelling/key signature behavior.
+                  key=keyAccidentals(value);
             }
 		} else {
 			size_t comment=line.find('%');
@@ -160,9 +230,13 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 		}
 		pos = end + 1;
 	}
-	double cursor=0, triplet=1.; int tripletLeft=0;
+	std::vector<size_t> repeatPositions;
+    body=expandABCRepeats(body,repeatPositions);
+    double cursor=0, triplet=1.; int tripletLeft=0;
 	for (size_t i=0; i<body.size();) {
 		char c=body[i];
+        if(std::find(repeatPositions.begin(),repeatPositions.end(),i)!=repeatPositions.end())
+            score->abcRepeatBeats.push_back(cursor);
 		if (c == '|') { barAcc.fill(999); ++i; continue; }
 		if (c == '(' && i+1<body.size() && body[i+1]=='3') {
 			tripletLeft=3; triplet=2./3.; i+=2; continue;
@@ -267,12 +341,17 @@ struct ABCSequencer : Module {
 	dsp::SchmittTrigger playButton, stopButton, resetButton, nextButton, prevButton;
 	dsp::SchmittTrigger playCV, stopCV, resetCV, nextCV, prevCV, clockTrigger;
 	dsp::PulseGenerator eocPulse;
+    std::atomic<int> eocMode{0}; // 0 plugin repeat, 1 ABC repeat, 2 tune change
+    size_t nextABCRepeat=0;
 	bool running=false, pendingStart=false;
 	double beat=0, clockTime=0, clockPeriod=.5;
 	int clockPulses=0, completed=0;
 	float resetFlash=0.f;
+    bool stopAtEndOfList=false;
+    std::atomic<bool> stoppedAtListEnd{false};
+    int listStartSong=0; // first tune of the current playback run
     bool previousExternalClock=false;
-    int externalPPQN=4;
+    int externalPPQN=1; // default for new modules; saved patches retain 4/24
     float fallbackBPM=120.f;
     double clockPhase=0.;
     dsp::PulseGenerator clockPulse;
@@ -285,14 +364,14 @@ struct ABCSequencer : Module {
 		configSwitch(REPEAT_PARAM,0,1,0,"Repeats",{"Off","On"});
 		configSwitch(REPEAT_COUNT_PARAM,0,3,0,"Repeat count",{"2","3","4","Infinite"});
 		configSwitch(ADVANCE_PARAM,0,1,0,"Continue to next tune",{"Off","On"});
-		configInput(CLOCK_INPUT,"External clock (4 or 24 PPQN)");
+		configInput(CLOCK_INPUT,"External clock (1, 4 or 24 PPQN)");
         configInput(QUANT_INPUT,"Polyphonic quantizer V/oct");
 		configInput(PLAY_INPUT,"Play trigger"); configInput(STOP_INPUT,"Stop trigger");
 		configInput(RESET_INPUT,"Reset trigger"); configInput(NEXT_INPUT,"Next tune trigger");
 		configInput(PREV_INPUT,"Previous tune trigger");
 		configOutput(PITCH_OUTPUT,"Polyphonic pitch (V/oct)");
 		configOutput(GATE_OUTPUT,"Polyphonic gate"); configOutput(EOC_OUTPUT,"End of cycle trigger");
-        configOutput(CLOCK_OUTPUT,"Internal clock, 4 PPQN");
+        configOutput(CLOCK_OUTPUT,"Clock: external passthrough or internal 4 PPQN");
         configOutput(QUANT_OUTPUT,"Key-quantized polyphonic V/oct");
 		for (int i=0;i<SONG_COUNT;i++) scores[i]=parseABC("");
 	}
@@ -333,6 +412,8 @@ struct ABCSequencer : Module {
 		json_object_set_new(root,"songs",arr);
 		json_object_set_new(root,"selectedSong",json_integer(selectedSong));
 		json_object_set_new(root,"darkPanel",json_boolean(darkPanel));
+        json_object_set_new(root,"eocMode",json_integer(eocMode.load()));
+        json_object_set_new(root,"stopAtEndOfList",json_boolean(stopAtEndOfList));
         json_object_set_new(root,"externalPPQN",json_integer(externalPPQN));
         json_object_set_new(root,"fallbackBPM",json_real(fallbackBPM));
 		return root;
@@ -349,13 +430,18 @@ struct ABCSequencer : Module {
 		}
 		json_t* v=json_object_get(root,"selectedSong");
 		if (json_is_integer(v)) selectedSong=std::max(0,std::min(SONG_COUNT-1,(int)json_integer_value(v)));
-		json_t* dark=json_object_get(root,"darkPanel");
+		json_t* mode=json_object_get(root,"eocMode");
+        if(json_is_integer(mode)) eocMode.store(std::max(0,std::min(2,(int)json_integer_value(mode))));
+        json_t* dark=json_object_get(root,"darkPanel");
 		if (dark) darkPanel=json_is_true(dark);
-		json_t* ppqn=json_object_get(root,"externalPPQN");
-        if (json_is_integer(ppqn)) externalPPQN=json_integer_value(ppqn)==24?24:4;
+		json_t* endMode=json_object_get(root,"stopAtEndOfList");
+        if (endMode) stopAtEndOfList=json_is_true(endMode);
+        json_t* ppqn=json_object_get(root,"externalPPQN");
+        if (json_is_integer(ppqn)) externalPPQN=(json_integer_value(ppqn)==24 || json_integer_value(ppqn)==4)?(int)json_integer_value(ppqn):1;
         json_t* bpm=json_object_get(root,"fallbackBPM");
         if (json_is_number(bpm)) fallbackBPM=std::max(20.f,std::min(300.f,(float)json_number_value(bpm)));
         playingSong=selectedSong;
+        listStartSong=selectedSong;
 	}
 
 	void process(const ProcessArgs& args) override {
@@ -391,18 +477,27 @@ struct ABCSequencer : Module {
 			if (clockPulses>0 && clockTime>.0005 && clockTime<10.) clockPeriod=clockTime;
 			clockTime=0.; ++clockPulses;
 		}
-		if (stop) {running=false; pendingStart=false; clockPhase=0.;}
+		int tuneAtStart=playingSong.load();
+        bool automaticTuneChange=false;
+        if (stop) {
+            running=false; pendingStart=false; clockPhase=0.;
+            beat=0.; completed=0; nextABCRepeat=0;
+            playingSong=listStartSong;
+            stoppedAtListEnd.store(true); // show the actual restart tune while stopped
+        }
 		if (reset) {beat=0; completed=0; running=false; pendingStart=false; resetFlash=.12f; clockPhase=0.;}
 
 		// A click on the LCD cues that tune, but never interrupts playback.
 		int cue=cueRequest.exchange(-1);
-		if (cue>=0 && cue<SONG_COUNT && !running) {playingSong=cue; beat=0; completed=0;}
+		if (cue>=0 && cue<SONG_COUNT && !running) {playingSong=cue; beat=0; completed=0; stoppedAtListEnd.store(false);}
         int requestedTune=playTuneRequest.exchange(-1);
         if (requestedTune>=0 && requestedTune<SONG_COUNT) {
             auto requestedScore=std::atomic_load(&scores[requestedTune]);
             if (requestedScore && requestedScore->beats>0) {
                 playingSong=requestedTune;
-                beat=0; completed=0; clockPhase=0.;
+                stoppedAtListEnd.store(false);
+                listStartSong=requestedTune;
+                beat=0; completed=0; clockPhase=0.; nextABCRepeat=0;
                 running=!external; pendingStart=external;
                 if (!external) clockPulse.trigger(.001f);
             }
@@ -410,12 +505,17 @@ struct ABCSequencer : Module {
 
 		int ps=playingSong.load();
 		if (next || prev) {
+            stoppedAtListEnd.store(false);
 			ps=nextFilled(ps,next?1:-1);
+            nextABCRepeat=0;
 			playingSong=ps;
 			beat=0; completed=0;
 			if (external && running) {running=false; pendingStart=true;}
 		}
 		if (play) {
+            stoppedAtListEnd.store(false);
+            listStartSong=playingSong.load();
+            nextABCRepeat=0;
 			beat=0; completed=0;
 			running=!external; pendingStart=external; clockPhase=0.;
             if (!external) clockPulse.trigger(.001f);
@@ -450,16 +550,36 @@ struct ABCSequencer : Module {
 				outputs[GATE_OUTPUT].setVoltage(gates[i],i);
 			}
 			beat+=args.sampleTime/period;
+            if(eocMode.load()==1) {
+                while(nextABCRepeat<score->abcRepeatBeats.size() &&
+                      beat>=score->abcRepeatBeats[nextABCRepeat]) {
+                    eocPulse.trigger(.01f); ++nextABCRepeat;
+                }
+            }
 			if (beat>=score->beats) {
-				eocPulse.trigger(.01f);
-				++completed; beat=0;
+				++completed; beat=0; nextABCRepeat=0;
 				bool repeat=params[REPEAT_PARAM].getValue()>.5f;
 				int choice=(int)std::round(params[REPEAT_COUNT_PARAM].getValue());
 				bool again=repeat && (choice==3 || completed<choice+2);
-				if (!again) {
+				if (again && eocMode.load()==0) eocPulse.trigger(.01f);
+                if (!again) {
 					completed=0;
-					if (params[ADVANCE_PARAM].getValue()>.5f) playingSong=nextFilled(ps,1);
-					else running=false;
+					if (params[ADVANCE_PARAM].getValue()>.5f) {
+                        int destination=nextFilled(ps,1);
+                        if (stopAtEndOfList && destination<=ps) {
+                            running=false;
+                            pendingStart=false;
+                            beat=0;
+                            // Return transport to the tune highlighted when stopped.
+                            // The LCD uses selectedSong while stopped.
+                            playingSong=ps;
+                            stoppedAtListEnd.store(true);
+                        } else {
+                            playingSong=destination;
+                            automaticTuneChange=(destination!=ps);
+                        }
+                    }
+                    else running=false;
 				}
 			}
 		} else {
@@ -469,6 +589,10 @@ struct ABCSequencer : Module {
 			outputs[GATE_OUTPUT].setVoltage(0);
 			if (running) running=false;   // the selected tune is empty: nothing to play
 		}
+        if(playingSong.load()!=tuneAtStart) {
+            nextABCRepeat=0;
+            if(automaticTuneChange && eocMode.load()==2) eocPulse.trigger(.01f);
+        }
         // Independent polyphonic quantizer. No K: means exact passthrough.
         auto keyScore=std::atomic_load(&scores[playingSong.load()]);
         int qc=inputs[QUANT_INPUT].isConnected()?inputs[QUANT_INPUT].getChannels():0;
@@ -494,7 +618,13 @@ struct ABCSequencer : Module {
             clockPhase+=args.sampleTime*bpm*4./60.;
             if(clockPhase>=1.) {clockPhase-=std::floor(clockPhase); clockPulse.trigger(.001f);}
         } else clockPhase=0.;
-        outputs[CLOCK_OUTPUT].setVoltage((clockEnabled && clockPulse.process(args.sampleTime))?10.f:0.f);
+        if(external) {
+            // Transparent voltage passthrough, including while stopped.
+            outputs[CLOCK_OUTPUT].setVoltage(inputs[CLOCK_INPUT].getVoltage());
+            clockPulse.process(args.sampleTime);
+        } else {
+            outputs[CLOCK_OUTPUT].setVoltage((clockEnabled && clockPulse.process(args.sampleTime))?10.f:0.f);
+        }
 		outputs[EOC_OUTPUT].setVoltage(eocPulse.process(args.sampleTime)?10.f:0.f);
 
 		// Status LEDs
@@ -569,7 +699,7 @@ struct TuneDisplay : widget::Widget {
 		for (int i = 0; i < SONG_COUNT; i++) {
 			float y = i * rowH;
 			bool isSel = (i == selected);
-			bool isHighlighted = (i == (active ? playing : selected));
+			bool isHighlighted = (i == ((active || (module && module->stoppedAtListEnd.load())) ? playing : selected));
 
 			if (isHighlighted) {   // highlight the playing tune while active
 				nvgBeginPath(args.vg);
@@ -906,7 +1036,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 	ABCSequencerWidget(ABCSequencer* module) {
 		setModule(module);
-		INFO("ABCSequencer BUILD MARKER 16HP-v13.12 loaded");
+		INFO("ABCSequencer BUILD MARKER 16HP-v13.23 loaded");
 		// 16 HP wide (15 px per HP) x standard 380 px height
 		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
 
@@ -946,7 +1076,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 		// Repeats: toggle, count knob, readout
 		addParam(createParamCentered<CKSS>(Vec(77,139),module,ABCSequencer::REPEAT_PARAM));
-		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(32,166),module,ABCSequencer::REPEAT_COUNT_PARAM));
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(28,166),module,ABCSequencer::REPEAT_COUNT_PARAM));
 		auto* repeatsReadout = new ReadoutDisplay;
 		repeatsReadout->module = module; repeatsReadout->kind = ReadoutDisplay::REPEATS;
 		repeatsReadout->box.size = Vec(30, 16);
@@ -1018,6 +1148,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 		menu->addChild(new MenuSeparator);
         menu->addChild(createMenuLabel("External clock resolution"));
+        menu->addChild(createCheckMenuItem("1 PPQN", "", [=](){return m->externalPPQN==1;}, [=](){m->externalPPQN=1;}));
         menu->addChild(createCheckMenuItem("4 PPQN", "", [=](){return m->externalPPQN==4;}, [=](){m->externalPPQN=4;}));
         menu->addChild(createCheckMenuItem("24 PPQN", "", [=](){return m->externalPPQN==24;}, [=](){m->externalPPQN=24;}));
         menu->addChild(createMenuLabel(string::f("Fallback BPM: %.0f",m->fallbackBPM)));
@@ -1025,7 +1156,19 @@ struct ABCSequencerWidget : ModuleWidget {
         bpmEntry->module = m;
         bpmEntry->setText(string::f("%.0f",m->fallbackBPM));
         menu->addChild(bpmEntry);
-		menu->addChild(createMenuLabel("Tunes"));
+		menu->addChild(new MenuSeparator);
+        menu->addChild(createSubmenuItem("End of tune list", "", [=](Menu* sub) {
+              sub->addChild(createCheckMenuItem("Loop to first tune", "", [=](){return !m->stopAtEndOfList;}, [=](){m->stopAtEndOfList=false;}));
+              sub->addChild(createCheckMenuItem("Stop playback", "", [=](){return m->stopAtEndOfList;}, [=](){m->stopAtEndOfList=true;}));
+          }));
+          menu->addChild(createSubmenuItem("EOC trigger mode", "", [=](Menu* sub) {
+            static const char* labels[]={"Plugin Repeat", "ABC Repeat", "Next Tune"};
+            for(int mode=0;mode<3;++mode)
+                sub->addChild(createCheckMenuItem(labels[mode], "",
+                    [=](){return m->eocMode.load()==mode;},
+                    [=](){m->eocMode.store(mode);}));
+        }));
+        menu->addChild(createMenuLabel("Tunes"));
 		for (int i = 0; i < SONG_COUNT; i++) {
 			std::string name = string::f("Tune %d: %s", i + 1,
 				m->titles[i].empty() ? "(empty)" : m->titles[i].c_str());
