@@ -1,4 +1,4 @@
-// ABCSequencer BUILD MARKER: 16HP-v13.23 (corrected arrow directions, one-click LCD delete)
+// ABCSequencer BUILD MARKER: 16HP-v13.26 (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
 #include <osdialog.h>
 #include <fstream>
@@ -27,6 +27,8 @@ struct Score {
     std::vector<double> abcRepeatBeats;
 	bool hasTempo = false, hasKey = false;
 	std::array<bool,12> scale{};
+    int keyTonic=-1;
+    std::string keyLabel="---";
 };
 
 static int pitchOf(char c, int octave, int accidental) {
@@ -131,6 +133,40 @@ static bool parseModalKey(std::string value, std::array<bool,12>& scale) {
     for(int k=0;k<7;++k) scale[(tonic+steps[m][k]+24)%12]=true;
     return true;
 }
+// Parse the tonic and display mode independently of the existing scale parser.
+static bool parseKeyDisplay(std::string value, int& tonic, std::string& label) {
+    size_t comment=value.find('%'); if(comment!=std::string::npos) value.resize(comment);
+    size_t i=0; while(i<value.size() && std::isspace((unsigned char)value[i])) ++i;
+    if(i==value.size()) return false;
+    char note=(char)std::toupper((unsigned char)value[i++]);
+    const std::string names="CDEFGAB";
+    size_t ix=names.find(note); if(ix==std::string::npos) return false;
+    static const int pitches[]={0,2,4,5,7,9,11};
+    tonic=pitches[ix]; label=std::string(1,note);
+    if(i<value.size() && (value[i]=='#' || value[i]=='b' || value[i]=='B')) {
+        char accidental=value[i++]; tonic+=(accidental=='#'?1:-1);
+        label+=(accidental=='#'?"#":"b");
+    }
+    std::string mode;
+    for(;i<value.size();++i) {
+        unsigned char c=(unsigned char)value[i];
+        if(std::isspace(c)) continue;
+        if(!std::isalpha(c)) return false;
+        mode+=(char)std::tolower(c);
+    }
+    const char* shortMode=nullptr;
+    if(mode.empty() || mode=="maj" || mode=="major" || mode=="ion" || mode=="ionian") shortMode="MAJ";
+    else if(mode=="m" || mode=="min" || mode=="minor" || mode=="aeo" || mode=="aeolian") shortMode="MIN";
+    else if(mode=="dor" || mode=="dorian") shortMode="DOR";
+    else if(mode=="phr" || mode=="phrygian") shortMode="PHR";
+    else if(mode=="lyd" || mode=="lydian") shortMode="LYD";
+    else if(mode=="mix" || mode=="mixolydian" || mode=="modal") shortMode="MIX";
+    else if(mode=="loc" || mode=="locrian") shortMode="LOC";
+    else return false;
+    label+=" "; label+=shortMode;
+    tonic=(tonic+12)%12;
+    return true;
+}
 // Expand standard ABC repeat bars before note parsing. Each repeat is expanded
 // exactly once; jumps mark where the second pass begins for EOC generation.
 // Handles |: :|, :| without opener, ::, and [1 / [2 alternate endings.
@@ -221,6 +257,10 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 				}
 			} else if (line[0] == 'K') {
                   score->hasKey=parseModalKey(value,score->scale);
+                  int tonic=-1; std::string keyName="---";
+                  if(score->hasKey && parseKeyDisplay(value,tonic,keyName)) {
+                      score->keyTonic=tonic; score->keyLabel=keyName;
+                  } else { score->keyTonic=-1; score->keyLabel="---"; }
                   // Preserve existing ABC note spelling/key signature behavior.
                   key=keyAccidentals(value);
             }
@@ -325,7 +365,7 @@ struct ABCSequencer : Module {
 		REPEAT_PARAM, REPEAT_COUNT_PARAM, ADVANCE_PARAM, PARAMS_LEN };
 	enum InputId { CLOCK_INPUT, PLAY_INPUT, STOP_INPUT, RESET_INPUT,
 		NEXT_INPUT, PREV_INPUT, QUANT_INPUT, INPUTS_LEN };
-	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, CLOCK_OUTPUT, QUANT_OUTPUT, OUTPUTS_LEN };
+	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, CLOCK_OUTPUT, QUANT_OUTPUT, KEY_OUTPUT, OUTPUTS_LEN };
 	enum LightId { PLAY_LIGHT, RESET_LIGHT, STOP_LIGHT, LIGHTS_LEN };
 
 	std::string songs[SONG_COUNT];
@@ -373,6 +413,7 @@ struct ABCSequencer : Module {
 		configOutput(GATE_OUTPUT,"Polyphonic gate"); configOutput(EOC_OUTPUT,"End of cycle trigger");
         configOutput(CLOCK_OUTPUT,"Clock: external passthrough or internal 4 PPQN");
         configOutput(QUANT_OUTPUT,"Key-quantized polyphonic V/oct");
+        configOutput(KEY_OUTPUT,"Key tonic octave 0 (V/oct)");
 		for (int i=0;i<SONG_COUNT;i++) scores[i]=parseABC("");
 	}
 
@@ -595,6 +636,9 @@ struct ABCSequencer : Module {
         }
         // Independent polyphonic quantizer. No K: means exact passthrough.
         auto keyScore=std::atomic_load(&scores[playingSong.load()]);
+        // C4 is 0 V, so tonic at octave 0 is (MIDI 12 + tonic - 60)/12.
+        outputs[KEY_OUTPUT].setVoltage((keyScore && keyScore->keyTonic>=0) ?
+            (keyScore->keyTonic-48)/12.f : 0.f);
         int qc=inputs[QUANT_INPUT].isConnected()?inputs[QUANT_INPUT].getChannels():0;
         outputs[QUANT_OUTPUT].setChannels(std::max(1,qc));
         for(int ch=0;ch<std::max(1,qc);ch++) {
@@ -866,6 +910,26 @@ struct TuneDisplay : widget::Widget {
 	}
 };
 
+// Key LCD: reads the immutable score for the current transport tune.
+struct KeyDisplay : widget::Widget {
+    ABCSequencer* module=nullptr;
+    void draw(const DrawArgs& args) override {
+        nvgBeginPath(args.vg);
+        nvgRoundedRect(args.vg,0.f,0.f,box.size.x,box.size.y,2.5f);
+        nvgFillColor(args.vg,nvgRGB(0,0,0)); nvgFill(args.vg);
+        auto font=APP->window->uiFont; if(!font) return;
+        std::string text="---";
+        if(module) {
+            int song=module->playingSong.load();
+            auto score=std::atomic_load(&module->scores[song]);
+            if(score) text=score->keyLabel;
+        }
+        nvgFontSize(args.vg,10.f); nvgFontFaceId(args.vg,font->handle);
+        nvgTextAlign(args.vg,NVG_ALIGN_CENTER|NVG_ALIGN_MIDDLE);
+        nvgFillColor(args.vg,nvgRGB(235,237,242));
+        nvgText(args.vg,box.size.x/2.f,box.size.y/2.f,text.c_str(),NULL);
+    }
+};
 // --- Small readouts next to the Repeats and Next Tune controls ------------------------------------
 struct ReadoutDisplay : widget::Widget {
 	enum Kind { REPEATS, CURRENT_TUNE };
@@ -1036,7 +1100,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 	ABCSequencerWidget(ABCSequencer* module) {
 		setModule(module);
-		INFO("ABCSequencer BUILD MARKER 16HP-v13.23 loaded");
+		INFO("ABCSequencer BUILD MARKER 16HP-v13.26 loaded");
 		// 16 HP wide (15 px per HP) x standard 380 px height
 		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
 
@@ -1111,8 +1175,14 @@ struct ABCSequencerWidget : ModuleWidget {
 		addInput(createInputCentered<PJ301MPort>(Vec(170,240),module,ABCSequencer::RESET_INPUT));
 		addInput(createInputCentered<PJ301MPort>(Vec(206,240),module,ABCSequencer::STOP_INPUT));
 
-        addInput(createInputCentered<PJ301MPort>(Vec(35,315),module,ABCSequencer::QUANT_INPUT));
-        addOutput(createOutputCentered<PJ301MPort>(Vec(73,315),module,ABCSequencer::QUANT_OUTPUT));
+        addInput(createInputCentered<PJ301MPort>(Vec(24,315),module,ABCSequencer::QUANT_INPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(62,315),module,ABCSequencer::QUANT_OUTPUT));
+        auto* keyDisplay=new KeyDisplay;
+        keyDisplay->module=module;
+        keyDisplay->box.pos=Vec(78,273);
+        keyDisplay->box.size=Vec(44,17);
+        addChild(keyDisplay);
+        addOutput(createOutputCentered<PJ301MPort>(Vec(100,315),module,ABCSequencer::KEY_OUTPUT));
         addOutput(createOutputCentered<PJ301MPort>(Vec(150,300),module,ABCSequencer::CLOCK_OUTPUT));
 		// Outputs
 		addOutput(createOutputCentered<PJ301MPort>(Vec(150,345),module,ABCSequencer::PITCH_OUTPUT));
