@@ -1,4 +1,4 @@
-// ABCSequencer BUILD MARKER: 16HP-v13.27 (corrected arrow directions, one-click LCD delete)
+// ABCSequencer BUILD MARKER: 16HP-v13.28-scroll-editor (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
 #include <osdialog.h>
 #include <fstream>
@@ -1001,16 +1001,46 @@ static void setupLogo(widget::SvgWidget* w, const std::string& path, const Vec& 
 }
 
 
-// Multiline ABC editor hosted in a Rack popup menu, without changing the 16HP panel.
-struct ABCPopupEditor : ui::TextField {
-    ABCSequencer* module = nullptr;
-    int tune = 0;
-    ABCPopupEditor() { multiline = true; box.size = Vec(520, 300); }
-    void onChange(const event::Change& e) override {
-        ui::TextField::onChange(e);
-        if (module) module->updateSong(tune, text);
-    }
-};
+// Scrollable multiline ABC editor. The viewport stays 520 x 300; only its
+  // content grows. No changes to the module, parser, or audio processing.
+  struct ABCPopupEditor : ui::TextField {
+      ABCSequencer* module = nullptr;
+      int tune = 0;
+      ABCPopupEditor() { multiline = true; box.size = Vec(500, 300); }
+      void resizeForText() {
+          size_t lines = 1;
+          for (char c : text) if (c == '\n') ++lines;
+          // Allow enough height for long pasted ABC files, including the last line.
+          box.size.y = std::max(300.f, 18.f * (float)lines + 24.f);
+      }
+      void onChange(const event::Change& e) override {
+          ui::TextField::onChange(e);
+          resizeForText();
+          if (module) module->updateSong(tune, text);
+      }
+  };
+  struct ABCEditorScroll : ui::ScrollWidget {
+      ABCPopupEditor* editor = nullptr;
+      int lastCursor = -1;
+      ABCEditorScroll() { box.size = Vec(520, 300); }
+      void setEditor(ABCPopupEditor* e) {
+          editor = e;
+          editor->box.pos = Vec(0, 0);
+          editor->resizeForText();
+          container->addChild(editor);
+      }
+      void step() override {
+          if (editor && editor->cursor != lastCursor) {
+              lastCursor = editor->cursor;
+              size_t n = std::min((size_t)std::max(0, lastCursor), editor->text.size());
+              size_t line = 0;
+              for (size_t i = 0; i < n; ++i) if (editor->text[i] == '\n') ++line;
+              // Follow the insertion point on keyboard navigation and pastes.
+              scrollTo(Rect(Vec(0.f, 18.f * (float)line), Vec(1.f, 22.f)));
+          }
+          ui::ScrollWidget::step();
+      }
+  };
 
 // Export a single tune's text to an .abc file chosen by the user.
 static void exportABCTune(ABCSequencer* m, int tune) {
@@ -1047,7 +1077,9 @@ struct ABCEditorMenuItem : MenuItem {
         editor->module = module;
         editor->tune = tune;
         if (module) editor->setText(module->songs[tune]);
-        menu->addChild(editor);
+        auto* scroll = new ABCEditorScroll;
+        scroll->setEditor(editor);
+        menu->addChild(scroll);
         auto* exportItem = new ABCExportItem;
         exportItem->module = module;
         exportItem->tune = tune;
@@ -1073,7 +1105,9 @@ struct ABCEditButton : ui::Button {
         editor->module = module;
         editor->tune = tune;
         editor->setText(module->songs[tune]);
-        menu->addChild(editor);
+        auto* scroll = new ABCEditorScroll;
+        scroll->setEditor(editor);
+        menu->addChild(scroll);
         auto* exportItem = new ABCExportItem;
         exportItem->module = module;
         exportItem->tune = tune;
@@ -1104,7 +1138,7 @@ struct ABCSequencerWidget : ModuleWidget {
 
 	ABCSequencerWidget(ABCSequencer* module) {
 		setModule(module);
-		INFO("ABCSequencer BUILD MARKER 16HP-v13.27 loaded");
+		INFO("ABCSequencer BUILD MARKER 16HP-v13.28-scroll-editor loaded");
 		// 16 HP wide (15 px per HP) x standard 380 px height
 		box.size = Vec(RACK_GRID_WIDTH * 16, RACK_GRID_HEIGHT);
 
