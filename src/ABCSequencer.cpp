@@ -1,5 +1,6 @@
 // ABCSequencer BUILD MARKER: 16HP-v13.28-scroll-editor (corrected arrow directions, one-click LCD delete)
 #include "plugin.hpp"
+#include "ABCVoiceProtocol.hpp"
 #include <osdialog.h>
 #include <fstream>
 #include <iterator>
@@ -21,7 +22,14 @@ struct NoteEvent {
 	NoteEvent(double s, double d, const std::vector<int>& p) : start(s), duration(d), pitches(p) {}
 };
 
+struct ChordSymbol {
+    double start;
+    std::vector<int> pitches;
+    ChordSymbol(double s,const std::vector<int>& p):start(s),pitches(p){}
+};
+
 struct Score {
+    std::vector<ChordSymbol> chordSymbols;
 	std::vector<NoteEvent> events;
 	double beats = 0, bpm = 120;
     std::vector<double> abcRepeatBeats;
@@ -215,9 +223,51 @@ static std::string expandABCRepeats(const std::string& body, std::vector<size_t>
     }
     return out;
 }
+// Chord-symbol support: a small, explicit subset of ABC quoted harmony labels.
+// Root, accidentals, major/minor/diminished/augmented, sus2/sus4 and sevenths.
+// Unrecognized quoted text remains an annotation and never creates notes.
+static std::vector<int> pitchesForChordSymbol(const std::string& symbol) {
+    if(symbol.empty()) return {};
+    const std::string letters="CDEFGAB";
+    char root=(char)std::toupper((unsigned char)symbol[0]);
+    size_t idx=letters.find(root);
+    if(idx==std::string::npos) return {};
+    static const int roots[]={0,2,4,5,7,9,11};
+    int pc=roots[idx];
+    size_t p=1;
+    if(p<symbol.size() && (symbol[p]=='#'||symbol[p]=='b')) pc+=(symbol[p++]=='#'?1:-1);
+    std::string suffix=symbol.substr(p);
+    std::transform(suffix.begin(),suffix.end(),suffix.begin(),[](unsigned char c){return (char)std::tolower(c);});
+    // Reject quoted words such as "Fine" rather than treating them as chords.
+    bool minor=false,dim=false,aug=false,sus2=false,sus4=false,major7=false,seventh=false;
+    if(suffix==""||suffix=="maj"||suffix=="major") {}
+    else if(suffix=="m"||suffix=="min"||suffix=="minor") minor=true;
+    else if(suffix=="dim"||suffix=="o") dim=true;
+    else if(suffix=="aug"||suffix=="+") aug=true;
+    else if(suffix=="sus"||suffix=="sus4") sus4=true;
+    else if(suffix=="sus2") sus2=true;
+    else if(suffix=="7") seventh=true;
+    else if(suffix=="m7"||suffix=="min7") {minor=true;seventh=true;}
+    else if(suffix=="maj7"||suffix=="ma7") {major7=true;}
+    else if(suffix=="dim7") {dim=true;seventh=true;}
+    else if(suffix=="m7b5") {dim=true;seventh=true;}
+    else if(suffix=="6"||suffix=="m6") {minor=suffix=="m6";}
+    else return {};
+    int third=sus2?2:sus4?5:(minor||dim?3:4);
+    int fifth=dim?6:aug?8:7;
+    int base=48+((pc+12)%12); // C3=48, a comfortable accompaniment register
+    std::vector<int> notes={base,base+third,base+fifth};
+    if(seventh) notes.push_back(base+(dim && suffix=="dim7"?9:10));
+    else if(major7) notes.push_back(base+11);
+    else if(suffix=="6"||suffix=="m6") notes.push_back(base+9);
+    return notes;
+}
+
 static std::shared_ptr<const Score> parseABC(const std::string& text) {
 	auto score = std::make_shared<Score>();
-	double unit = .5; // ABC default L:1/8, in quarter-note beats
+	double unit = .5; // ABC default, updated from M: unless L: is explicit
+    bool explicitLength = false;
+    double meterNumerator = 4., meterDenominator = 4.;
 	std::array<int,7> key{};
 	std::array<int,7> barAcc;
 	barAcc.fill(999);
@@ -231,12 +281,21 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 			std::string value = line.substr(2);
 			while (!value.empty() && std::isspace((unsigned char)value[0])) value.erase(0,1);
 			while (!value.empty() && std::isspace((unsigned char)value.back())) value.pop_back();
-			if (line[0] == 'L') {
+			if (line[0] == 'M') {
+                size_t slash=value.find('/');
+                if (slash!=std::string::npos) {
+                    double a=std::atof(value.substr(0,slash).c_str());
+                    double b=std::atof(value.substr(slash+1).c_str());
+                    if(a>0 && b>0) {meterNumerator=a;meterDenominator=b;}
+                } else if(value=="C") {meterNumerator=4;meterDenominator=4;}
+                else if(value=="C|") {meterNumerator=2;meterDenominator=2;}
+                if(!explicitLength) unit=(meterNumerator/meterDenominator)<.75 ? .25 : .5;
+            } else if (line[0] == 'L') {
 				size_t slash = value.find('/');
 				if (slash != std::string::npos) {
 					double a=std::atof(value.substr(0,slash).c_str());
 					double b=std::atof(value.substr(slash+1).c_str());
-					if (a>0 && b>0) unit=4*a/b;
+					if (a>0 && b>0) {unit=4*a/b; explicitLength=true;}
 				}
 			} else if (line[0] == 'Q') {
 				size_t eq=value.find('=');
@@ -274,7 +333,16 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
     body=expandABCRepeats(body,repeatPositions);
     double cursor=0, triplet=1.; int tripletLeft=0;
 	for (size_t i=0; i<body.size();) {
-		char c=body[i];
+        char c=body[i];
+        // Quoted ABC chord symbols are annotations, not notes or time events.
+        if(c=='"') {
+            size_t close=body.find('"',i+1);
+            if(close==std::string::npos) {++i;continue;}
+            auto chord=pitchesForChordSymbol(body.substr(i+1,close-i-1));
+            if(!chord.empty()) score->chordSymbols.push_back(ChordSymbol{cursor,chord});
+            i=close+1;
+            continue;
+        }
         if(std::find(repeatPositions.begin(),repeatPositions.end(),i)!=repeatPositions.end())
             score->abcRepeatBeats.push_back(cursor);
 		if (c == '|') { barAcc.fill(999); ++i; continue; }
@@ -317,6 +385,51 @@ static std::shared_ptr<const Score> parseABC(const std::string& text) {
 	}
 	score->beats=cursor;
 	return score;
+}
+
+// Split ABC voice streams without changing the established single-timeline parser.
+// V: declaration order determines output numbers, not lexicographic order of voice IDs.
+static std::array<std::shared_ptr<const Score>,16> parseVoiceScores(const std::string& text) {
+    std::array<std::shared_ptr<const Score>,16> result{};
+    std::vector<std::string> ids;
+    std::array<std::string,16> bodies{};
+    std::string headers;
+    int current=-1;
+    auto selectVoice=[&](const std::string& token)->int {
+        size_t p=token.find_first_not_of(" \t");
+        if(p==std::string::npos) return -1;
+        size_t end=token.find_first_of(" \t\r\n]",p);
+        std::string id=token.substr(p,end==std::string::npos?std::string::npos:end-p);
+        for(size_t i=0;i<ids.size();++i) if(ids[i]==id) return (int)i;
+        if(ids.size()>=16) return -1;
+        ids.push_back(id); return (int)ids.size()-1;
+    };
+    size_t pos=0;
+    while(pos<text.size()) {
+        size_t end=text.find('\n',pos);
+        if(end==std::string::npos) end=text.size();
+        std::string line=text.substr(pos,end-pos);
+        if(line.size()>1 && line[0]=='V' && line[1]==':') {
+            current=selectVoice(line.substr(2));
+        } else if(line.size()>1 && std::isalpha((unsigned char)line[0]) && line[1]==':') {
+            if(line[0]=='K'||line[0]=='L'||line[0]=='M'||line[0]=='Q') headers+=line+"\n";
+        } else if(line.rfind("%%",0)!=0 && line.rfind("w:",0)!=0 && line.rfind("W:",0)!=0) {
+            size_t i=0;
+            while(i<line.size()) {
+                if(line.compare(i,3,"[V:")==0) {
+                    size_t close=line.find(']',i+3);
+                    if(close!=std::string::npos) {current=selectVoice(line.substr(i+3,close-i-3));i=close+1;continue;}
+                }
+                if(current>=0) bodies[current]+=line[i];
+                ++i;
+            }
+            if(current>=0) bodies[current]+='\n';
+        }
+        pos=end+1;
+    }
+    if(ids.empty()) {result[0]=parseABC(text);return result;}
+    for(size_t i=0;i<ids.size();++i) result[i]=parseABC(headers+bodies[i]);
+    return result;
 }
 
 // --- Text helpers for pasted ABC ---------------------------------------------------------------
@@ -371,6 +484,7 @@ struct ABCSequencer : Module {
 	std::string songs[SONG_COUNT];
 	std::string titles[SONG_COUNT];                 // display titles, set by updateSong()
 	std::shared_ptr<const Score> scores[SONG_COUNT];
+    std::array<std::shared_ptr<const Score>,16> voiceScores[SONG_COUNT];
 	int selectedSong = 0;                           // the tune that copy/paste acts on (UI only)
 	bool darkPanel = true;                          // panel theme, saved with the patch
 	std::atomic<int> playingSong{0};                // the tune the sequencer will play / is playing
@@ -415,14 +529,20 @@ struct ABCSequencer : Module {
         configOutput(CLOCK_OUTPUT,"Clock: external passthrough or internal 4 PPQN");
         configOutput(QUANT_OUTPUT,"Key-quantized polyphonic V/oct");
         configOutput(KEY_OUTPUT,"Key tonic (selectable octave, V/oct)");
-		for (int i=0;i<SONG_COUNT;i++) scores[i]=parseABC("");
+		for (int i=0;i<SONG_COUNT;i++) {
+            scores[i]=parseABC("");
+            voiceScores[i][0]=scores[i];
+        }
 	}
 
 	void updateSong(int i, const std::string& s) {
 		if (i<0 || i>=SONG_COUNT) return;
 		songs[i]=normalizeText(s);
 		titles[i]=extractTitle(songs[i]);
-		std::atomic_store(&scores[i],parseABC(songs[i]));
+		auto voices=parseVoiceScores(songs[i]);
+        // For multivoice ABC the primary module follows voice 1, not a concatenation of all parts.
+        std::atomic_store(&scores[i],voices[0] ? voices[0] : parseABC(songs[i]));
+        for(int v=0;v<16;++v) std::atomic_store(&voiceScores[i][v],voices[v]);
 	}
 
 	// Called from the UI thread (menu / Ctrl+V on the LCD).
@@ -489,6 +609,11 @@ struct ABCSequencer : Module {
         listStartSong=selectedSong;
 	}
 
+    // Expander event lookup cache, owned by each sequencer instance.
+    const Score* voiceCacheScore[16] = {};
+    int voiceCacheIndex[16] = {};
+    double voiceCacheBeat[16] = {};
+    bool voiceCacheValid[16] = {};
 	void process(const ProcessArgs& args) override {
 		bool playBtn=playButton.process(params[PLAY_PARAM].getValue());
         bool playTrig=playCV.process(inputs[PLAY_INPUT].getVoltage());
@@ -570,6 +695,8 @@ struct ABCSequencer : Module {
 		}
         ps=playingSong.load();
 		auto score=std::atomic_load(&scores[ps]);
+        const double outputBeat=beat;
+        const bool outputRunning=running && score && score->beats>0;
 		if (running && score && score->beats>0) {
 			double period=external ? clockPeriod*externalPPQN : 60./(score->hasTempo ? score->bpm : fallbackBPM);
 			if (period<.001) period=.5;
@@ -637,6 +764,78 @@ struct ABCSequencer : Module {
         if(playingSong.load()!=tuneAtStart) {
             nextABCRepeat=0;
             if(automaticTuneChange && eocMode.load()==2) eocPulse.trigger(.01f);
+        }
+        // Expander optimization v1: one atomic score load per voice and
+        // logarithmic event/chord lookup. No transport or parser changes.
+        if(rightExpander.module && (rightExpander.module->model==modelABCVoice16 || rightExpander.module->model==modelABCVoice8)) {
+            auto* frame=(ABCVoiceFrame*)rightExpander.module->leftExpander.producerMessage;
+            if(frame) {
+                *frame=ABCVoiceFrame{};
+                frame->running=outputRunning;
+                int song=playingSong.load();
+                std::shared_ptr<const Score> chordPart;
+                for(int v=0;v<16;++v) {
+                    auto part=std::atomic_load(&voiceScores[song][v]);
+                    if(!part) {voiceCacheValid[v]=false;continue;}
+                    frame->present[v]=!part->events.empty();
+                    if(v==15) frame->finalVoiceReserved=true;
+                    if(!chordPart && !part->chordSymbols.empty()) chordPart=part;
+                    if(!outputRunning || part->beats<=0 || part->events.empty()) {
+                        voiceCacheValid[v]=false;
+                        continue;
+                    }
+                    // Parsed note events are sequential and ordered by start time.
+                    const auto& events=part->events;
+                    // Reuse the active event index until the next event starts.
+                    // Re-search after backward transport, tune/score change, or reset.
+                    int idx=-1;
+                    if(voiceCacheValid[v] && voiceCacheScore[v]==part.get() &&
+                       outputBeat>=voiceCacheBeat[v] &&
+                       (voiceCacheIndex[v]+1>=(int)events.size() ||
+                        outputBeat<events[voiceCacheIndex[v]+1].start)) {
+                        idx=voiceCacheIndex[v];
+                    } else {
+                        auto found=std::upper_bound(events.begin(),events.end(),outputBeat,
+                            [](double t,const NoteEvent& ev){return t<ev.start;});
+                        idx=(int)(found-events.begin())-1;
+                    }
+                    voiceCacheScore[v]=part.get();
+                    voiceCacheIndex[v]=idx;
+                    voiceCacheBeat[v]=outputBeat;
+                    voiceCacheValid[v]=true;
+                    if(idx<0) continue;
+                    auto it=events.begin()+idx;
+                    if(outputBeat>=it->start && outputBeat<it->start+it->duration) {
+                        const float gate=(outputBeat-it->start)<it->duration*.9 ? 10.f : 0.f;
+                        int n=std::min(16,(int)it->pitches.size());
+                        frame->channels[v]=n;
+                        for(int c=0;c<n;++c) {
+                            frame->pitch[v][c]=(it->pitches[c]-60)/12.f;
+                            frame->gate[v][c]=gate;
+                        }
+                    }
+                }
+                if(chordPart) {
+                    frame->chordPresent=true;
+                    frame->chordPlaybackBeat=outputBeat;
+                    if(outputRunning) {
+                        const auto& marks=chordPart->chordSymbols;
+                        auto it=std::upper_bound(marks.begin(),marks.end(),outputBeat,
+                            [](double t,const ChordSymbol& mark){return t<mark.start;});
+                        if(it!=marks.begin()) {
+                            --it;
+                            frame->chordEventIndex=(int)(it-marks.begin());
+                            int n=std::min(16,(int)it->pitches.size());
+                            frame->chordChannels=n;
+                            for(int c=0;c<n;++c) {
+                                frame->chordPitch[c]=(it->pitches[c]-60)/12.f;
+                                frame->chordGate[c]=10.f;
+                            }
+                        }
+                    }
+                }
+                rightExpander.module->leftExpander.messageFlipRequested=true;
+            }
         }
         // Independent polyphonic quantizer. No K: means exact passthrough.
         auto keyScore=std::atomic_load(&scores[playingSong.load()]);
