@@ -170,7 +170,7 @@ struct ABCVoice8Widget : ModuleWidget {
         auto* m=dynamic_cast<ABCVoice8*>(module);
         if(!m)return;
         menu->addChild(createMenuLabel("A/D envelope"));
-          menu->addChild(createCheckMenuItem("A/D Amp Chain (Gate output)", "", [m](){return m->adEnabled;},[m](){m->adEnabled=!m->adEnabled;}));
+          menu->addChild(createCheckMenuItem("A/D or Gate out", "", [m](){return m->adEnabled;},[m](){m->adEnabled=!m->adEnabled;}));
           menu->addChild(createMenuLabel("ABC chord symbols"));
         menu->addChild(createCheckMenuItem("Play ABC Chord Symbols on Voice 8", "", [m](){return m->playChordSymbols;},[m](){m->playChordSymbols=!m->playChordSymbols;}));
         menu->addChild(createMenuLabel("Voice 8 music takes priority"));

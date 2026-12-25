@@ -170,7 +170,7 @@ struct ABCVoice16Widget : ModuleWidget {
         auto* m=dynamic_cast<ABCVoice16*>(module);
         if(!m)return;
         menu->addChild(createMenuLabel("A/D envelope"));
-          menu->addChild(createCheckMenuItem("A/D Amp Chain (Gate output)", "", [m](){return m->adEnabled;},[m](){m->adEnabled=!m->adEnabled;}));
+          menu->addChild(createCheckMenuItem("A/D or Gate out", "", [m](){return m->adEnabled;},[m](){m->adEnabled=!m->adEnabled;}));
           menu->addChild(createMenuLabel("ABC chord symbols"));
         menu->addChild(createCheckMenuItem("Play ABC Chord Symbols on Voice 16", "", [m](){return m->playChordSymbols;},[m](){m->playChordSymbols=!m->playChordSymbols;}));
         menu->addChild(createMenuLabel("Voice 16 music takes priority"));

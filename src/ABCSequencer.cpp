@@ -478,7 +478,7 @@ struct ABCSequencer : Module {
 		REPEAT_PARAM, REPEAT_COUNT_PARAM, ADVANCE_PARAM, PARAMS_LEN };
 	enum InputId { CLOCK_INPUT, PLAY_INPUT, STOP_INPUT, RESET_INPUT,
 		NEXT_INPUT, PREV_INPUT, QUANT_INPUT, INPUTS_LEN };
-	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, CLOCK_OUTPUT, QUANT_OUTPUT, KEY_OUTPUT, OUTPUTS_LEN };
+	enum OutputId { PITCH_OUTPUT, GATE_OUTPUT, EOC_OUTPUT, CLOCK_OUTPUT, QUANT_OUTPUT, KEY_OUTPUT, CHORD_PITCH_OUTPUT, CHORD_GATE_OUTPUT, OUTPUTS_LEN };
 	enum LightId { PLAY_LIGHT, RESET_LIGHT, STOP_LIGHT, LIGHTS_LEN };
 
 	std::string songs[SONG_COUNT];
@@ -529,6 +529,8 @@ struct ABCSequencer : Module {
         configOutput(CLOCK_OUTPUT,"Clock: external passthrough or internal 4 PPQN");
         configOutput(QUANT_OUTPUT,"Key-quantized polyphonic V/oct");
         configOutput(KEY_OUTPUT,"Key tonic (selectable octave, V/oct)");
+        configOutput(CHORD_PITCH_OUTPUT,"Quoted chord symbol V/oct (polyphonic)");
+        configOutput(CHORD_GATE_OUTPUT,"Quoted chord symbol gate (polyphonic)");
 		for (int i=0;i<SONG_COUNT;i++) {
             scores[i]=parseABC("");
             voiceScores[i][0]=scores[i];
@@ -835,6 +837,30 @@ struct ABCSequencer : Module {
                     }
                 }
                 rightExpander.module->leftExpander.messageFlipRequested=true;
+            }
+        }
+        // Independent quoted-chord outputs. Bracketed ABC chords remain on the main voice.
+        // The same parsed chord-symbol notes are used by the expanders.
+        {
+            std::shared_ptr<const Score> harmony;
+            int currentSong=playingSong.load();
+            for(int v=0;v<16;++v) {
+                auto part=std::atomic_load(&voiceScores[currentSong][v]);
+                if(part && !part->chordSymbols.empty()) {harmony=part;break;}
+            }
+            int n=0;
+            const ChordSymbol* activeChord=nullptr;
+            if(outputRunning && harmony) {
+                const auto& marks=harmony->chordSymbols;
+                auto it=std::upper_bound(marks.begin(),marks.end(),outputBeat,
+                    [](double t,const ChordSymbol& mark){return t<mark.start;});
+                if(it!=marks.begin()) {--it;activeChord=&*it;n=std::min(16,(int)it->pitches.size());}
+            }
+            outputs[CHORD_PITCH_OUTPUT].setChannels(std::max(1,n));
+            outputs[CHORD_GATE_OUTPUT].setChannels(std::max(1,n));
+            for(int c=0;c<std::max(1,n);++c) {
+                outputs[CHORD_PITCH_OUTPUT].setVoltage(activeChord && c<n ? (activeChord->pitches[c]-60)/12.f : 0.f,c);
+                outputs[CHORD_GATE_OUTPUT].setVoltage(activeChord && c<n ? 10.f : 0.f,c);
             }
         }
         // Independent polyphonic quantizer. No K: means exact passthrough.
@@ -1396,13 +1422,13 @@ struct ABCSequencerWidget : ModuleWidget {
 
 		// Transport buttons (above their jacks)
 		addParam(createParamCentered<LEDButton>(Vec(128,195),module,ABCSequencer::PLAY_PARAM));
-		addParam(createParamCentered<LEDButton>(Vec(168,195),module,ABCSequencer::RESET_PARAM));
-		addParam(createParamCentered<LEDButton>(Vec(208,195),module,ABCSequencer::STOP_PARAM));
+		// RESET remains available by trigger input, but has no panel button.
+		addParam(createParamCentered<LEDButton>(Vec(168,195),module,ABCSequencer::STOP_PARAM));
 
 		// Status LEDs beside the Play / Reset / Stop labels
 		addChild(createLightCentered<SmallLight<GreenLight>>(Vec(151,220),module,ABCSequencer::PLAY_LIGHT));
-		addChild(createLightCentered<SmallLight<YellowLight>>(Vec(191,220),module,ABCSequencer::RESET_LIGHT));
-		addChild(createLightCentered<SmallLight<RedLight>>(Vec(226,220),module,ABCSequencer::STOP_LIGHT));
+		
+		addChild(createLightCentered<SmallLight<RedLight>>(Vec(191,220),module,ABCSequencer::STOP_LIGHT));
 
 		// Input jacks
 		addInput(createInputCentered<PJ301MPort>(Vec(26,240),module,ABCSequencer::PREV_INPUT));
@@ -1416,15 +1442,17 @@ struct ABCSequencerWidget : ModuleWidget {
         addOutput(createOutputCentered<PJ301MPort>(Vec(62,315),module,ABCSequencer::QUANT_OUTPUT));
         auto* keyDisplay=new KeyDisplay;
         keyDisplay->module=module;
-        keyDisplay->box.pos=Vec(78,273);
+        keyDisplay->box.pos=Vec(79,263);
         keyDisplay->box.size=Vec(44,17);
         addChild(keyDisplay);
-        addOutput(createOutputCentered<PJ301MPort>(Vec(100,315),module,ABCSequencer::KEY_OUTPUT));
-        addOutput(createOutputCentered<PJ301MPort>(Vec(150,300),module,ABCSequencer::CLOCK_OUTPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(100,293),module,ABCSequencer::KEY_OUTPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(160,295),module,ABCSequencer::CLOCK_OUTPUT));
 		// Outputs
-		addOutput(createOutputCentered<PJ301MPort>(Vec(150,345),module,ABCSequencer::PITCH_OUTPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(192,345),module,ABCSequencer::GATE_OUTPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(192,300),module,ABCSequencer::EOC_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(160,340),module,ABCSequencer::PITCH_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(202,340),module,ABCSequencer::GATE_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(202,295),module,ABCSequencer::EOC_OUTPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(89,332),module,ABCSequencer::CHORD_PITCH_OUTPUT));
+        addOutput(createOutputCentered<PJ301MPort>(Vec(115,332),module,ABCSequencer::CHORD_GATE_OUTPUT));
 	}
 
 	void step() override {
