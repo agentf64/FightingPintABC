@@ -1,15 +1,18 @@
 {
   "slug": "FightingPintABC",
-  "name": "Fighting Pint ABC Sequencer",
-  "version": "2.0.14",
-  "license": "CC0-1.0",
+  "name": "ABC Sequencer",
   "brand": "Fighting Pint",
+  "version": "2.0.15",
+  "license": "GPL-3.0-or-later",
   "author": "Seth Moore",
+  "authorEmail": "agentf64@gmail.com",
+  "authorUrl": "https://wwwfightingpint.com",
+  "manualUrl": "https://github.com/agentf64/FightingPintABC",
   "modules": [
     {
       "slug": "ABCSequencer",
       "name": "ABC Sequencer",
-      "description": "polyphonic ABC notation sequencer",
+      "description": "Polyphonic ABC notation sequencer",
       "tags": [
         "Sequencer"
       ]

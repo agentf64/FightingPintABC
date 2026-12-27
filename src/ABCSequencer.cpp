@@ -1423,20 +1423,20 @@ struct ABCSequencerWidget : ModuleWidget {
 		// Transport buttons (above their jacks)
 		addParam(createParamCentered<LEDButton>(Vec(128,195),module,ABCSequencer::PLAY_PARAM));
 		// RESET remains available by trigger input, but has no panel button.
-		addParam(createParamCentered<LEDButton>(Vec(168,195),module,ABCSequencer::STOP_PARAM));
+		addParam(createParamCentered<LEDButton>(Vec(180,195),module,ABCSequencer::STOP_PARAM));
 
 		// Status LEDs beside the Play / Reset / Stop labels
 		addChild(createLightCentered<SmallLight<GreenLight>>(Vec(151,220),module,ABCSequencer::PLAY_LIGHT));
 		
-		addChild(createLightCentered<SmallLight<RedLight>>(Vec(191,220),module,ABCSequencer::STOP_LIGHT));
+		addChild(createLightCentered<SmallLight<RedLight>>(Vec(200,220),module,ABCSequencer::STOP_LIGHT));
 
 		// Input jacks
-		addInput(createInputCentered<PJ301MPort>(Vec(26,240),module,ABCSequencer::PREV_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(62,240),module,ABCSequencer::NEXT_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(98,240),module,ABCSequencer::CLOCK_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(134,240),module,ABCSequencer::PLAY_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(170,240),module,ABCSequencer::RESET_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(206,240),module,ABCSequencer::STOP_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(40,240),module,ABCSequencer::PREV_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(80,240),module,ABCSequencer::NEXT_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(120,240),module,ABCSequencer::CLOCK_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(160,240),module,ABCSequencer::PLAY_INPUT));
+		
+		addInput(createInputCentered<PJ301MPort>(Vec(200,240),module,ABCSequencer::STOP_INPUT));
 
         addInput(createInputCentered<PJ301MPort>(Vec(24,315),module,ABCSequencer::QUANT_INPUT));
         addOutput(createOutputCentered<PJ301MPort>(Vec(62,315),module,ABCSequencer::QUANT_OUTPUT));
